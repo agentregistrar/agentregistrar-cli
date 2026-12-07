@@ -1,0 +1,15 @@
+{
+  "name": "@agentregistrar/shared",
+  "version": "0.2.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./schemas/pdp": "./src/schemas/pdp.ts",
+    "./org/scopes": "./src/org/scopes.ts"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  }
+}

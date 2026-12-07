@@ -1,0 +1,11 @@
+{
+  "name": "@agentregistrar/broker-core",
+  "version": "0.2.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./pdp/*": "./src/pdp/*.ts"
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "name": "@agentregistrar/cli",
+  "version": "0.2.0",
+  "description": "Apache-2.0 CLI and customer-side MCP router (agentregistrar / arctl) for Agent Registrar: zero-account scan/wrap, local MCP target introspection, SQL and argument policy enforcement, shadow mode, shareable policy packs, client config sync, MPP request attestation, and org administration.",
+  "license": "Apache-2.0",
+  "private": false,
+  "type": "module",
+  "homepage": "https://agentregistrar.dev/docs/mcp-gateways/cli-and-sidecar/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/agentregistrar/agentregistrar-cli.git",
+    "directory": "packages/cli"
+  },
+  "keywords": [
+    "mcp",
+    "ai-agents",
+    "agent-identity",
+    "mcp-router",
+    "mcp-security",
+    "agentregistrar"
+  ],
+  "bin": {
+    "agentregistrar": "./dist/index.js",
+    "arctl": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json --noEmit && node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "typescript": "^6.0.3"
+  }
+}

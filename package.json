@@ -1,0 +1,17 @@
+{
+  "name": "agentregistrar-cli-workspace",
+  "private": true,
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@9.15.4",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "pnpm --filter @agentregistrar/cli build && pnpm --filter @agentregistrar/gateway-sidecar build",
+    "typecheck": "pnpm --filter @agentregistrar/cli typecheck && pnpm --filter @agentregistrar/gateway-sidecar typecheck"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^6.0.3"
+  }
+}

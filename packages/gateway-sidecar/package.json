@@ -1,0 +1,61 @@
+{
+  "name": "@agentregistrar/gateway-sidecar",
+  "version": "0.1.0",
+  "description": "Optional self-hostable in-VPC policy-sync sidecar and Envoy v3 extAuthz gRPC/HTTP PDP for Agent Registrar",
+  "license": "Apache-2.0",
+  "private": false,
+  "type": "module",
+  "homepage": "https://agentregistrar.dev/docs/mcp-gateways/cli-and-sidecar/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/agentregistrar/agentregistrar-cli.git",
+    "directory": "packages/gateway-sidecar"
+  },
+  "keywords": [
+    "mcp",
+    "envoy",
+    "ext-authz",
+    "agentgateway",
+    "ai-agents",
+    "agentregistrar"
+  ],
+  "bin": {
+    "agentregistrar-gateway-sidecar": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "envoy_ext_authz.proto",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json --noEmit && node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.12.6",
+    "@grpc/proto-loader": "^0.7.15",
+    "@hono/node-server": "^1.14.4",
+    "hono": "^4.13.23",
+    "jose": "^6.2.19",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "typescript": "^6.0.3"
+  }
+}
