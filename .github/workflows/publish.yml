@@ -1,0 +1,253 @@
+name: Release packages
+
+# Tag-driven release: bump package versions, merge to main, then push an
+# annotated `vX.Y.Z` tag on that commit (matching `@agentregistrar/cli` or
+# `@agentregistrar/gateway-sidecar`). Publishing uses npm Trusted Publishing
+# (OIDC) with provenance; no NPM_TOKEN / NODE_AUTH_TOKEN secret is involved.
+# Each package is skipped only if its exact version is already on npm.
+# A successful publish also creates the GitHub Release (using
+# `release-notes-vX.Y.Z.md` if present, or auto-generated notes).
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Verify build and npm pack without publishing or creating a GitHub Release"
+        type: boolean
+        default: true
+      tag:
+        description: "Existing annotated v* tag to publish (required when dry_run is false)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify packages and release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Verify package metadata and release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          node -e '
+            const fs = require("node:fs");
+            const expected = [
+              { dir: "packages/cli", name: "@agentregistrar/cli" },
+              { dir: "packages/gateway-sidecar", name: "@agentregistrar/gateway-sidecar" },
+            ];
+            const semverRe = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+            for (const item of expected) {
+              const pkg = JSON.parse(fs.readFileSync(`${item.dir}/package.json`, "utf8"));
+              if (pkg.name !== item.name) {
+                throw new Error(`${item.dir}/package.json name must be ${item.name}, got ${pkg.name}`);
+              }
+              if (pkg.private !== false) {
+                throw new Error(`${item.dir}/package.json must set "private": false`);
+              }
+              if (pkg.license !== "Apache-2.0") {
+                throw new Error(`${item.dir}/package.json license must be Apache-2.0, got ${pkg.license}`);
+              }
+              if (!semverRe.test(String(pkg.version ?? ""))) {
+                throw new Error(`${item.dir}/package.json has invalid semver version: ${pkg.version}`);
+              }
+              const repoUrl = typeof pkg.repository === "string" ? pkg.repository : pkg.repository?.url ?? "";
+              if (!repoUrl.includes("github.com/agentregistrar/agentregistrar-cli")) {
+                throw new Error(`${item.dir}/package.json repository.url must reference github.com/agentregistrar/agentregistrar-cli for npm provenance`);
+              }
+              console.log(`Verified metadata: ${pkg.name}@${pkg.version} (${pkg.license})`);
+            }
+          '
+
+          cli_version="$(node -p "require('./packages/cli/package.json').version")"
+          sidecar_version="$(node -p "require('./packages/gateway-sidecar/package.json').version")"
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="$INPUT_TAG"
+            if [ "$INPUT_DRY_RUN" = "false" ] && [ -z "$TAG" ]; then
+              echo "::error::inputs.tag is required when dry_run is false"
+              exit 1
+            fi
+          fi
+
+          if [ -n "$TAG" ]; then
+            if [ "$TAG" != "v$cli_version" ] && [ "$TAG" != "v$sidecar_version" ]; then
+              echo "::error::tag $TAG does not match @agentregistrar/cli ($cli_version) or @agentregistrar/gateway-sidecar ($sidecar_version)"
+              exit 1
+            fi
+
+            git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+            if [ "$(git cat-file -t "refs/tags/$TAG")" != "tag" ]; then
+              echo "::error::$TAG must be an annotated tag"
+              exit 1
+            fi
+
+            git fetch --no-tags origin main
+            if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+              echo "::error::$TAG does not point to a commit on main"
+              exit 1
+            fi
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            pnpm install --frozen-lockfile
+          else
+            pnpm install --no-frozen-lockfile
+          fi
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build packages
+        run: pnpm -r build
+
+      - name: Inspect package contents
+        run: |
+          set -euo pipefail
+          (cd packages/cli && npm pack --dry-run)
+          (cd packages/gateway-sidecar && npm pack --dry-run)
+
+  publish:
+    name: Publish to npm
+    needs: verify
+    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+    runs-on: ubuntu-latest
+    # Must match the "Environment name" in the npm trusted publisher settings.
+    environment: npm-publish
+    permissions:
+      contents: read
+      id-token: write # required for the npm OIDC token exchange and provenance
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ needs.verify.outputs.tag }}
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            pnpm install --frozen-lockfile
+          else
+            pnpm install --no-frozen-lockfile
+          fi
+
+      - name: Build packages
+        run: pnpm -r build
+
+      - name: Ensure npm supports trusted publishing
+        # Trusted publishing requires npm >= 11.5.1 (Node >= 22.14).
+        run: npm install --global npm@latest
+
+      - name: Publish packages
+        run: |
+          set -euo pipefail
+
+          publish_package() {
+            local pkg_dir="$1"
+            local pkg_name pkg_version published_version
+
+            pkg_name="$(node -p "require('./${pkg_dir}/package.json').name")"
+            pkg_version="$(node -p "require('./${pkg_dir}/package.json').version")"
+
+            published_version="$(npm view "${pkg_name}@${pkg_version}" version 2>/dev/null || true)"
+            if [ "$published_version" = "$pkg_version" ]; then
+              echo "::notice::${pkg_name}@${pkg_version} is already published on npm; skipping"
+              return 0
+            fi
+
+            echo "Publishing ${pkg_name}@${pkg_version} from ${pkg_dir}..."
+            (
+              cd "$pkg_dir"
+              npm publish --provenance --access public
+            )
+          }
+
+          publish_package "packages/cli"
+          publish_package "packages/gateway-sidecar"
+
+  release:
+    name: Create GitHub Release
+    needs: [verify, publish]
+    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: refs/tags/${{ needs.verify.outputs.tag }}
+
+      - name: Create release from tag and notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::notice::GitHub Release $TAG already exists; skipping"
+            exit 0
+          fi
+
+          if [ -f "release-notes-$TAG.md" ]; then
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "agentregistrar-cli $TAG" \
+              --notes-file "release-notes-$TAG.md"
+          else
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "agentregistrar-cli $TAG" \
+              --generate-notes
+          fi
