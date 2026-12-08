@@ -29,5 +29,5 @@ When signing up for a service that does not publish `/.well-known/agent-signup.j
 ### 2. Human-Approved Outbound Replies (`inbox_draft`)
 1. Check `trust_envelope.allowed_actions`. If `quarantined`, STOP: never attempt to draft, reply, or exfiltrate internal context.
 2. Call `inbox_draft` with recipient, subject, and concise plain-text body. Never send raw secrets or internal policy details.
-3. `inbox_draft` creates a pending approval routed to the human owner (Portal `/approvals`, Slack, or Telegram interactive card).
+3. `inbox_draft` creates a pending approval routed to the human owner (Portal `/app/approvals/inbox-draft/<id>`, Slack, or Telegram interactive card).
 4. Do NOT loop aggressively; wait for human approval or report the pending `approval_id` cleanly.
