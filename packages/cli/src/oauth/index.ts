@@ -4,10 +4,13 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { auth, UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { OAuthClientInformationMixed } from "@modelcontextprotocol/sdk/shared/auth.js";
-import { CliError, EXIT_AUTH, EXIT_ERROR } from "../exit-codes.js";
+import { CliError, EXIT_AUTH, EXIT_ERROR, EXIT_USAGE } from "../exit-codes.js";
 import {
+  resolveSecretString,
   resolveVaultUri,
+  scrubResolvedSecrets,
   storeKeychainSecret,
+  VaultError,
 } from "../vault/index.js";
 import {
   AgentRegistrarOAuthProvider,
@@ -41,6 +44,9 @@ export interface AuthenticateMcpOAuthOptions {
   targetSlug: string;
   serverUrl: string;
   scopes?: string[];
+  clientId?: string;
+  clientSecret?: string;
+  redirectPort?: number;
   clientMetadataUrl?: string;
   noBrowser?: boolean;
   timeoutSeconds?: number;
@@ -116,6 +122,7 @@ function doesClientInfoMatchRedirectUri(
 async function listenLoopbackCallbackServer(
   server: Server,
   preferredPort: number | null,
+  strictPort = false,
 ): Promise<number> {
   const tryListen = (port: number) =>
     new Promise<number>((resolve, reject) => {
@@ -138,6 +145,9 @@ async function listenLoopbackCallbackServer(
     });
 
   if (preferredPort !== null) {
+    if (strictPort) {
+      return await tryListen(preferredPort);
+    }
     try {
       return await tryListen(preferredPort);
     } catch {
@@ -145,6 +155,20 @@ async function listenLoopbackCallbackServer(
     }
   }
   return await tryListen(0);
+}
+
+function isDcrUnsupportedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /does not support dynamic client registration/i.test(msg);
+}
+
+function makeDcrUnsupportedError(): CliError {
+  return new CliError(
+    EXIT_AUTH,
+    "oauth_dcr_unsupported",
+    "Authorization server does not support Dynamic Client Registration (RFC 7591).",
+    'Pass pre-registered OAuth app credentials via --oauth-client-id <id> --oauth-client-secret "$CLIENT_SECRET" --oauth-redirect-port <port>, or use --header "Authorization: Bearer $TOKEN".',
+  );
 }
 
 function escapeHtml(text: string): string {
@@ -250,6 +274,46 @@ export function createUpstreamOAuthProvider(
 export async function authenticateMcpOAuth(
   options: AuthenticateMcpOAuthOptions,
 ): Promise<AuthenticateMcpOAuthResult> {
+  if (options.clientSecret && !options.clientId?.trim()) {
+    throw new CliError(
+      EXIT_USAGE,
+      "missing_oauth_client_id",
+      "--oauth-client-secret requires --oauth-client-id.",
+    );
+  }
+  if (
+    options.redirectPort !== undefined &&
+    (!Number.isInteger(options.redirectPort) ||
+      options.redirectPort < 1 ||
+      options.redirectPort > 65535)
+  ) {
+    throw new CliError(
+      EXIT_USAGE,
+      "invalid_oauth_redirect_port",
+      `Invalid --oauth-redirect-port '${String(options.redirectPort)}'. Expected an integer between 1 and 65535.`,
+    );
+  }
+
+  let resolvedClientId: string | undefined;
+  let resolvedClientSecret: string | undefined;
+  try {
+    if (options.clientId?.trim()) {
+      resolvedClientId = (await resolveSecretString(options.clientId.trim())).trim();
+    }
+    if (options.clientSecret !== undefined && options.clientSecret.length > 0) {
+      resolvedClientSecret = await resolveSecretString(options.clientSecret);
+    }
+  } catch (err) {
+    if (err instanceof VaultError) {
+      throw new CliError(EXIT_ERROR, err.code, err.message, err.hint);
+    }
+    throw new CliError(
+      EXIT_ERROR,
+      "vault_resolve_failed",
+      scrubResolvedSecrets(err instanceof Error ? err.message : String(err)),
+    );
+  }
+
   if (options.forceReauth) {
     deleteUpstreamOAuthRecord(options.targetSlug);
   }
@@ -384,15 +448,31 @@ export async function authenticateMcpOAuth(
   });
 
   const existingRecord = loadUpstreamOAuthRecord(options.targetSlug);
-  const preferredPort = !options.clientMetadataUrl
-    ? extractCachedLoopbackPort(existingRecord?.client_info)
-    : null;
+  const explicitPort = options.redirectPort ?? null;
+  const preferredPort =
+    explicitPort !== null
+      ? explicitPort
+      : !options.clientMetadataUrl && !resolvedClientId
+        ? extractCachedLoopbackPort(existingRecord?.client_info)
+        : null;
 
   let boundPort: number;
   try {
-    boundPort = await listenLoopbackCallbackServer(server, preferredPort);
+    boundPort = await listenLoopbackCallbackServer(
+      server,
+      preferredPort,
+      explicitPort !== null,
+    );
   } catch {
     server.close();
+    if (explicitPort !== null) {
+      throw new CliError(
+        EXIT_ERROR,
+        "oauth_loopback_port_in_use",
+        `Failed to bind OAuth callback listener on 127.0.0.1:${explicitPort}.`,
+        "Free that port or choose another registered port with --oauth-redirect-port <port>.",
+      );
+    }
     throw new CliError(
       EXIT_ERROR,
       "oauth_loopback_failed",
@@ -406,6 +486,7 @@ export async function authenticateMcpOAuth(
   // not match the newly bound loopback callback URL (e.g. occupied port or port 0).
   if (
     !options.clientMetadataUrl &&
+    !resolvedClientId &&
     existingRecord?.client_info &&
     !doesClientInfoMatchRedirectUri(existingRecord.client_info, redirectUrl)
   ) {
@@ -419,6 +500,8 @@ export async function authenticateMcpOAuth(
     interactive: true,
     redirectUrl,
     scopes: options.scopes,
+    clientId: resolvedClientId,
+    clientSecret: resolvedClientSecret,
     clientMetadataUrl: options.clientMetadataUrl,
     stateToken: expectedState,
     tokenSecretBackend: options.tokenSecretBackend,
@@ -456,6 +539,8 @@ export async function authenticateMcpOAuth(
     } catch (err) {
       if (err instanceof UnauthorizedError || provider.lastAuthorizationUrl) {
         needsCodeExchange = true;
+      } else if (isDcrUnsupportedError(err)) {
+        throw makeDcrUnsupportedError();
       } else {
         throw err;
       }
@@ -477,7 +562,14 @@ export async function authenticateMcpOAuth(
       timer.unref();
 
       const authCode = await codePromise;
-      await transport.finishAuth(authCode);
+      try {
+        await transport.finishAuth(authCode);
+      } catch (err) {
+        if (isDcrUnsupportedError(err)) {
+          throw makeDcrUnsupportedError();
+        }
+        throw err;
+      }
     }
 
     try {

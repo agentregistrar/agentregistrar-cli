@@ -15,6 +15,7 @@ import { runPacksCommand } from "./commands/packs.js";
 import { runPoliciesCommand } from "./commands/policies.js";
 import { runRouterCommand } from "./commands/router.js";
 import { runScanCommand } from "./commands/scan.js";
+import { runScoreCommand } from "./commands/score.js";
 import { runSecretsCommand } from "./commands/secrets.js";
 import { runSyncCommand } from "./commands/sync.js";
 import { runTargetsCommand } from "./commands/targets.js";
@@ -28,7 +29,7 @@ import {
 } from "./exit-codes.js";
 import { printCliError } from "./output.js";
 
-const CLI_VERSION = "0.2.0";
+const CLI_VERSION = "0.3.0";
 
 function printRootHelp(): void {
   process.stdout.write([
@@ -40,6 +41,7 @@ function printRootHelp(): void {
     "",
     "Zero-Account Local Security:",
     "  scan      Audit local Cursor, Claude Code, Codex, and VS Code MCP configs (blast radius & token savings)",
+    "  score     Grade any remote or local MCP server for policy-readiness, context tax, and OAuth 2.1",
     "  wrap      Back up IDE MCP configs and wrap servers behind local .agentregistrar.yaml guardrails",
     "  unwrap    Restore original IDE MCP configs byte-for-byte in one command",
     "  packs     List or inspect shareable community Policy Packs (list|show)",
@@ -141,6 +143,9 @@ async function main(): Promise<void> {
     switch (command) {
       case "scan":
         exitCode = await runScanCommand(subArgv, globals);
+        break;
+      case "score":
+        exitCode = await runScoreCommand(subArgv, globals);
         break;
       case "wrap":
         exitCode = await runWrapCommand(subArgv, globals);

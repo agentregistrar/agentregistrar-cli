@@ -43,7 +43,7 @@ function printTargetsHelp(): void {
     "Usage:",
     "  agentregistrar targets list [--local] [--json]",
     "  agentregistrar targets add <name> <url-or-stdio-cmd> [options]",
-    "  agentregistrar targets auth <slug> [--reauth] [--revoke] [--scope <scope>] [--no-browser] [--json]",
+    "  agentregistrar targets auth <slug> [--reauth] [--revoke] [--scope <scope>] [--oauth-client-id <id>] [--oauth-client-secret <secret>] [--oauth-redirect-port <port>] [--no-browser] [--json]",
     "  agentregistrar targets remove <name> [--json]",
     "  agentregistrar targets create --slug <slug> --name <name> --upstream-url <url> [--gateway-id <uuid>] [--dry-run]",
     "",
@@ -59,6 +59,9 @@ function printTargetsHelp(): void {
     "  --vault <keychain|op|bw>   Store literal plaintext --header/--env secrets into a secret vault automatically",
     "  --oauth                    Authenticate against hosted MCP server via OAuth 2.1 + RFC 9728 + PKCE",
     "  --oauth-scope <scope>      Optional OAuth scope (repeatable, used with --oauth)",
+    "  --oauth-client-id <id>     Pre-registered OAuth client_id for non-DCR servers (e.g. Slack, GitHub)",
+    "  --oauth-client-secret <s>  Pre-registered OAuth client_secret (supports $ENV_VAR / vault URI)",
+    "  --oauth-redirect-port <p>  Fixed loopback callback port on 127.0.0.1:<port>/callback",
     "  --no-browser               Do not auto-open browser during --oauth flow (prints authorization URL)",
     "  --preset <mode>            Default posture: read-only | standard | strict (default: standard)",
     "  --slug <slug>              Target slug override (default: slugified <name>)",
@@ -121,6 +124,28 @@ function parseEnvEntries(entries: string[] | undefined): Record<string, string> 
     env[key] = val;
   }
   return env;
+}
+
+function parseOptionalRedirectPort(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new CliError(
+      EXIT_USAGE,
+      "invalid_oauth_redirect_port",
+      `Invalid --oauth-redirect-port '${raw}'. Expected an integer between 1 and 65535.`,
+    );
+  }
+  const port = Number(trimmed);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new CliError(
+      EXIT_USAGE,
+      "invalid_oauth_redirect_port",
+      `Invalid --oauth-redirect-port '${raw}'. Expected an integer between 1 and 65535.`,
+    );
+  }
+  return port;
 }
 
 function parsePreset(raw: string | undefined): TargetPreset {
@@ -319,7 +344,14 @@ export async function runTargetsCommand(
         reauth: { type: "boolean", default: false },
         revoke: { type: "boolean", default: false },
         scope: { type: "string", multiple: true },
+        "client-id": { type: "string" },
+        "oauth-client-id": { type: "string" },
+        "client-secret": { type: "string" },
+        "oauth-client-secret": { type: "string" },
+        "redirect-port": { type: "string" },
+        "oauth-redirect-port": { type: "string" },
         "client-metadata-url": { type: "string" },
+        "oauth-client-metadata-url": { type: "string" },
         "no-browser": { type: "boolean", default: false },
         json: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
@@ -378,11 +410,30 @@ export async function runTargetsCommand(
       return EXIT_OK;
     }
 
+    const authClientId =
+      parsed.values["oauth-client-id"]?.trim() ||
+      parsed.values["client-id"]?.trim() ||
+      undefined;
+    const authClientSecret =
+      parsed.values["oauth-client-secret"] ||
+      parsed.values["client-secret"] ||
+      undefined;
+    const authRedirectPort = parseOptionalRedirectPort(
+      parsed.values["oauth-redirect-port"] ?? parsed.values["redirect-port"],
+    );
+    const authClientMetadataUrl =
+      parsed.values["oauth-client-metadata-url"]?.trim() ||
+      parsed.values["client-metadata-url"]?.trim() ||
+      undefined;
+
     const authResult = await authenticateMcpOAuth({
       targetSlug: target.slug,
       serverUrl: target.url,
       scopes: parsed.values.scope ?? target.auth?.oauth_scopes,
-      clientMetadataUrl: parsed.values["client-metadata-url"],
+      clientId: authClientId,
+      clientSecret: authClientSecret,
+      redirectPort: authRedirectPort,
+      clientMetadataUrl: authClientMetadataUrl,
       noBrowser: parsed.values["no-browser"],
       forceReauth: parsed.values.reauth,
     });
@@ -433,6 +484,9 @@ export async function runTargetsCommand(
         vault: { type: "string" },
         oauth: { type: "boolean", default: false },
         "oauth-scope": { type: "string", multiple: true },
+        "oauth-client-id": { type: "string" },
+        "oauth-client-secret": { type: "string" },
+        "oauth-redirect-port": { type: "string" },
         "oauth-client-metadata-url": { type: "string" },
         "no-browser": { type: "boolean", default: false },
         "force-reauth": { type: "boolean", default: false },
@@ -507,7 +561,19 @@ export async function runTargetsCommand(
     );
     const dryRun = parsed.values["dry-run"];
     const localOnly = parsed.values["local-only"];
-    const useOAuth = parsed.values.oauth;
+    const addOAuthClientId = parsed.values["oauth-client-id"]?.trim() || undefined;
+    const addOAuthClientSecret = parsed.values["oauth-client-secret"] || undefined;
+    const addOAuthRedirectPort = parseOptionalRedirectPort(
+      parsed.values["oauth-redirect-port"],
+    );
+    const useOAuth =
+      parsed.values.oauth ||
+      Boolean(
+        addOAuthClientId ||
+          addOAuthClientSecret ||
+          addOAuthRedirectPort !== undefined ||
+          parsed.values["oauth-client-metadata-url"]?.trim(),
+      );
     const vaultFlag = parsed.values.vault?.trim().toLowerCase();
 
     if (
@@ -626,6 +692,9 @@ export async function runTargetsCommand(
           targetSlug: slug,
           serverUrl: targetInput,
           scopes: parsed.values["oauth-scope"],
+          clientId: addOAuthClientId,
+          clientSecret: addOAuthClientSecret,
+          redirectPort: addOAuthRedirectPort,
           clientMetadataUrl: parsed.values["oauth-client-metadata-url"],
           noBrowser: parsed.values["no-browser"],
           forceReauth: parsed.values["force-reauth"],

@@ -27,6 +27,10 @@ export interface CreateUpstreamOAuthProviderOptions {
   interactive?: boolean;
   /** Loopback redirect URL (e.g. `http://127.0.0.1:54321/callback`) for interactive auth. */
   redirectUrl?: string;
+  /** Optional pre-registered OAuth client_id for servers without RFC 7591 DCR (e.g. Slack, GitHub). */
+  clientId?: string;
+  /** Optional pre-registered OAuth client_secret for confidential OAuth clients. */
+  clientSecret?: string;
   /** Optional SEP-991 Client ID Metadata Document HTTPS URL. */
   clientMetadataUrl?: string;
   /** Optional explicit OAuth scopes to request. */
@@ -60,6 +64,8 @@ export class AgentRegistrarOAuthProvider implements OAuthClientProvider {
   private readonly serverUrl: string;
   private readonly interactive: boolean;
   private readonly _redirectUrl: string;
+  private readonly staticClientId?: string;
+  private readonly staticClientSecret?: string;
   private readonly _clientMetadataUrl?: string;
   private readonly scopes?: string[];
   private readonly _stateToken: string;
@@ -73,6 +79,8 @@ export class AgentRegistrarOAuthProvider implements OAuthClientProvider {
     this.serverUrl = options.serverUrl;
     this.interactive = options.interactive === true;
     this._redirectUrl = options.redirectUrl ?? "http://127.0.0.1:0/callback";
+    this.staticClientId = options.clientId?.trim() || undefined;
+    this.staticClientSecret = options.clientSecret || undefined;
     this._clientMetadataUrl = options.clientMetadataUrl;
     this.scopes = options.scopes;
     this._stateToken = options.stateToken ?? randomBytes(24).toString("base64url");
@@ -95,7 +103,7 @@ export class AgentRegistrarOAuthProvider implements OAuthClientProvider {
       redirect_uris: [this._redirectUrl],
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
-      token_endpoint_auth_method: "none",
+      token_endpoint_auth_method: this.staticClientSecret ? "client_secret_post" : "none",
       ...(this.scopes && this.scopes.length > 0 ? { scope: this.scopes.join(" ") } : {}),
     };
   }
@@ -133,6 +141,19 @@ export class AgentRegistrarOAuthProvider implements OAuthClientProvider {
         throw new UpstreamReauthRequiredError(this.targetSlug);
       }
       return rec.client_info;
+    }
+    if (this.staticClientId) {
+      const matchingIssuer =
+        rec?.client_info?.client_id === this.staticClientId &&
+        "issuer" in rec.client_info &&
+        typeof rec.client_info.issuer === "string"
+          ? rec.client_info.issuer
+          : undefined;
+      return {
+        client_id: this.staticClientId,
+        ...(this.staticClientSecret ? { client_secret: this.staticClientSecret } : {}),
+        ...(matchingIssuer ? { issuer: matchingIssuer } : {}),
+      } as OAuthClientInformationMixed;
     }
     return rec?.client_info;
   }

@@ -2,6 +2,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { globMatch } from "@agentregistrar/broker-core/pdp/glob";
 import { classifyCatalogTool } from "@agentregistrar/broker-core/pdp/tool-classifier";
+import { scoreMcpServer, type McpScoreGrade } from "@agentregistrar/shared/mcp-score";
 import type { GlobalCliOptions } from "../client.js";
 import { EXIT_OK, EXIT_USAGE, CliError } from "../exit-codes.js";
 import {
@@ -75,6 +76,8 @@ interface ScannedServerReport {
   already_wrapped: boolean;
   introspected: boolean;
   introspection_error: string | null;
+  grade: McpScoreGrade | null;
+  score: number | null;
   total_tools: number;
   read_only_tools: number;
   write_or_destructive_tools: number;
@@ -185,6 +188,8 @@ export async function runScanCommand(
         already_wrapped: server.alreadyWrapped,
         introspected: false,
         introspection_error: null,
+        grade: null,
+        score: null,
         total_tools: 0,
         read_only_tools: 0,
         write_or_destructive_tools: 0,
@@ -208,6 +213,7 @@ export async function runScanCommand(
         args: server.args,
         env: server.env,
         timeoutMs,
+        preserveRawForAudit: true,
       });
 
       const classifiedTools: Array<{
@@ -266,6 +272,14 @@ export async function runScanCommand(
           ? Math.round(((Math.max(0, totalTokens - afterTokens)) / totalTokens) * 1000) / 10
           : recPack?.estimated_token_savings_percent ?? 0;
 
+      const scoreReport = scoreMcpServer({
+        tools: introspected.rawTools ?? [],
+        serverName: server.serverName,
+        slug: server.slug,
+        version: introspected.serverInfo?.version ?? null,
+        transport: server.transport,
+      });
+
       reports.push({
         client: server.client,
         config_path: server.configPath,
@@ -275,6 +289,8 @@ export async function runScanCommand(
         already_wrapped: false,
         introspected: true,
         introspection_error: null,
+        grade: scoreReport.grade,
+        score: scoreReport.score,
         total_tools: classifiedTools.length,
         read_only_tools: readCount,
         write_or_destructive_tools: writeCount,
@@ -297,6 +313,8 @@ export async function runScanCommand(
         already_wrapped: false,
         introspected: false,
         introspection_error: err instanceof Error ? err.message : String(err),
+        grade: null,
+        score: null,
         total_tools: 0,
         read_only_tools: 0,
         write_or_destructive_tools: 0,
@@ -394,10 +412,13 @@ export async function runScanCommand(
 
   process.stdout.write(
     renderTable(
-      ["CLIENT", "SERVER", "TOOLS", "WRITE/SQL", "TOKENS", "PACK", "SECRETS"],
+      ["CLIENT", "SERVER", "GRADE", "TOOLS", "WRITE/SQL", "TOKENS", "PACK", "SECRETS"],
       reports.map((r) => [
         r.client,
         r.already_wrapped ? r.server_name + " (wrapped)" : r.server_name,
+        r.introspected && r.grade !== null && r.score !== null
+          ? `${r.grade} (${r.score})`
+          : "-",
         r.introspected
           ? String(r.total_tools)
           : r.introspection_error

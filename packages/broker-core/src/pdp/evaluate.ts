@@ -3,7 +3,7 @@
  *
  * Hard invariants:
  * - Zero DB, HTTP, or Node/env I/O imports: executes identically in hosted
- *   the hosted control plane, in-VPC `packages/gateway-sidecar`, and `agentregistrar router`.
+ *   `apps/broker-api`, in-VPC `packages/gateway-sidecar`, and `arctl router`.
  * - Fail-closed cross-channel agent identity resolution (Mode A path, Mode B
  *   JWT `act.sub` / `agent_id`, Mode C `X-Agent-Id` / verified `X-Agent-Token`).
  * - Four-layer strict permission intersection (`caller_scopes ∩ org_ceiling ∩
@@ -903,7 +903,7 @@ function extractDatabaseArg(
 
 /**
  * Pure, fail-closed policy evaluation function shared between Hosted PDP
- * (hosted control plane), In-VPC Sidecar (`packages/gateway-sidecar`), and `agentregistrar router`.
+ * (`apps/broker-api`), In-VPC Sidecar (`packages/gateway-sidecar`), and `arctl router`.
  */
 export function evaluatePolicy(
   input: EvaluatePolicyInput,

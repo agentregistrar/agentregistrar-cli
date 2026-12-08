@@ -8,6 +8,9 @@ import {
   StreamableHTTPClientTransport,
   StreamableHTTPError,
 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  type McpRawTool,
+} from "@agentregistrar/shared/mcp-score";
 import { CliError, EXIT_AUTH, EXIT_ERROR, EXIT_USAGE } from "./exit-codes.js";
 import {
   type LocalTargetTransport,
@@ -98,9 +101,27 @@ export interface IntrospectedTool {
   secretReadHeuristic?: boolean;
 }
 
+export interface IntrospectedServerInfo {
+  name?: string;
+  version?: string;
+}
+
 export interface IntrospectResult {
   transport: LocalTargetTransport;
   tools: IntrospectedTool[];
+  /**
+   * Raw upstream `tools/list` entries preserving unhardened annotations and `_meta`.
+   * Only populated when `preserveRawForAudit: true` is explicitly requested.
+   */
+  rawTools?: McpRawTool[];
+  /** Server name/version reported during MCP initialize handshake, if provided. */
+  serverInfo?: IntrospectedServerInfo;
+  /** Elapsed milliseconds for connect + tools/list discovery. */
+  introspectLatencyMs?: number;
+  /** Elapsed milliseconds for transport/client close. */
+  shutdownDurationMs?: number;
+  /** True when the client and transport closed cleanly within 2,000 ms. */
+  cleanShutdown?: boolean;
 }
 
 /**
@@ -312,10 +333,16 @@ export async function introspectMcpTarget(params: {
   authProvider?: OAuthClientProvider;
   /** Optional target slug to automatically load stored OAuth 2.1 tokens if present. */
   oauthTargetSlug?: string;
+  /**
+   * When true, also returns raw upstream `tools/list` entries (`rawTools`) with
+   * unhardened `annotations` and `_meta` for policy-readiness auditing.
+   * `tools` remains fail-closed hardened for all callers.
+   */
+  preserveRawForAudit?: boolean;
 }): Promise<IntrospectResult> {
   const timeoutMs = params.timeoutMs ?? 15_000;
   const client = new Client(
-    { name: "agentregistrar-cli", version: "0.2.0" },
+    { name: "agentregistrar-cli", version: "0.3.0" },
     { capabilities: {} },
   );
   // Fail-closed sampling guard during introspection as well.
@@ -324,7 +351,9 @@ export async function introspectMcpTarget(params: {
   });
 
   let closeTransport: (() => Promise<void>) | null = null;
+  let closed = false;
   let usedOAuth = Boolean(params.authProvider);
+  const startedAt = Date.now();
 
   try {
     if (params.transport === "http") {
@@ -378,6 +407,7 @@ export async function introspectMcpTarget(params: {
     }
 
     const tools: IntrospectedTool[] = [];
+    const rawTools: McpRawTool[] | undefined = params.preserveRawForAudit ? [] : undefined;
     let cursor: string | undefined;
     for (let page = 0; page < 20; page += 1) {
       const response = await withTimeout(
@@ -419,14 +449,59 @@ export async function introspectMcpTarget(params: {
           ...(hardened.annotations ? { annotations: hardened.annotations } : {}),
           ...(hardened.secretReadHeuristic ? { secretReadHeuristic: true } : {}),
         });
+
+        if (rawTools) {
+          rawTools.push({
+            ...rawToolObj,
+            name: tool.name,
+          } as McpRawTool);
+        }
       }
       cursor = response.nextCursor;
       if (!cursor) break;
     }
 
+    const introspectLatencyMs = Date.now() - startedAt;
+    const rawServerVersion = client.getServerVersion();
+    const serverInfo: IntrospectedServerInfo | undefined =
+      rawServerVersion &&
+      (typeof rawServerVersion.name === "string" || typeof rawServerVersion.version === "string")
+        ? {
+            ...(typeof rawServerVersion.name === "string" && rawServerVersion.name.trim()
+              ? { name: rawServerVersion.name.trim() }
+              : {}),
+            ...(typeof rawServerVersion.version === "string" && rawServerVersion.version.trim()
+              ? { version: rawServerVersion.version.trim() }
+              : {}),
+          }
+        : undefined;
+
+    const closeStartedAt = Date.now();
+    let closeFailed = false;
+    try {
+      await client.close();
+    } catch {
+      closeFailed = true;
+    }
+    if (closeTransport) {
+      try {
+        await closeTransport();
+      } catch {
+        closeFailed = true;
+      }
+    }
+    closed = true;
+    const shutdownDurationMs = Date.now() - closeStartedAt;
+    const cleanShutdown = !closeFailed && shutdownDurationMs <= 2_000;
+
     return {
       transport: params.transport,
       tools,
+      ...(rawTools ? { rawTools } : {}),
+      ...(serverInfo && (serverInfo.name || serverInfo.version) ? { serverInfo } : {}),
+      introspectLatencyMs,
+      shutdownDurationMs,
+      cleanShutdown,
     };
   } catch (error) {
     if (error instanceof CliError) {
@@ -463,16 +538,18 @@ export async function introspectMcpTarget(params: {
       "Verify the MCP URL or stdio command and any --header / --env / --oauth credentials.",
     );
   } finally {
-    try {
-      await client.close();
-    } catch {
-      // Ignore cleanup errors.
-    }
-    if (closeTransport) {
+    if (!closed) {
       try {
-        await closeTransport();
+        await client.close();
       } catch {
         // Ignore cleanup errors.
+      }
+      if (closeTransport) {
+        try {
+          await closeTransport();
+        } catch {
+          // Ignore cleanup errors.
+        }
       }
     }
   }

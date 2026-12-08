@@ -7,7 +7,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./schemas/pdp": "./src/schemas/pdp.ts",
-    "./org/scopes": "./src/org/scopes.ts"
+    "./org/scopes": "./src/org/scopes.ts",
+    "./mcp-score": "./src/mcp-score.ts"
   },
   "dependencies": {
     "zod": "^4.6.7"

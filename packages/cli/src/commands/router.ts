@@ -115,7 +115,7 @@ function createMcpServerForContext(
   },
 ): Server {
   const server = new Server(
-    { name: "agentregistrar-router", version: "0.2.0" },
+    { name: "agentregistrar-router", version: "0.3.0" },
     { capabilities: { tools: {}, resources: {}, prompts: {} } },
   );
 
