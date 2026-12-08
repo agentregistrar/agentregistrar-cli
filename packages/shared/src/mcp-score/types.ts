@@ -33,6 +33,8 @@ export type ToolAuditFlag =
   | "secret_read_marked_readonly"
   | "read_misannotated_destructive"
   | "write_misannotated_readonly"
+  | "read_marked_non_readonly"
+  | "destructive_marked_nondestructive"
   | "redundant_destructive_on_readonly"
   | "mega_schema"
   | "verbose_description"
@@ -127,6 +129,8 @@ export interface ScoreCheckResult {
   title: string;
   pointsAwarded: number;
   pointsMax: number;
+  /** Points deducted by a security gate check (`pointsMax === 0`). */
+  pointsDeducted?: number;
   severity: ScoreCheckSeverity;
   passed: boolean;
   criticalFlag: boolean;

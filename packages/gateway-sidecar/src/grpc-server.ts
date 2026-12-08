@@ -308,6 +308,18 @@ function extractGrpcRequestSignals(
     asString(contextExtensions["x-ar-gateway-key"]) ??
     "";
 
+  const explicitModeDToken =
+    getHeader(httpHeaders, "x-ar-authorization-token")?.trim() ??
+    getHeader(httpHeaders, "x-ar-wag-token")?.trim() ??
+    pickFirst(["x-ar-authorization-token", "x-ar-wag-token", "authorization_token"]) ??
+    null;
+  const rawAuthorizationToken =
+    explicitModeDToken ?? getHeader(httpHeaders, "authorization") ?? null;
+  const gatewayResourceUri =
+    getHeader(httpHeaders, "x-ar-gateway-resource-uri")?.trim() ??
+    pickFirst(["x-ar-gateway-resource-uri", "gateway_resource_uri"]) ??
+    null;
+
   return {
     gatewayKey,
     signals: {
@@ -318,6 +330,9 @@ function extractGrpcRequestSignals(
       headerAgentId: getHeader(httpHeaders, "x-agent-id")?.trim() ?? null,
       rawAgentToken: getHeader(httpHeaders, "x-agent-token") ?? null,
       rawStepupToken: getHeader(httpHeaders, "x-stepup-token") ?? null,
+      rawAuthorizationToken,
+      explicitAuthorizationToken: Boolean(explicitModeDToken),
+      gatewayResourceUri,
       requestedTool,
       requestedToolArguments,
       targetSlug,

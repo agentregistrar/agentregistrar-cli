@@ -9,6 +9,8 @@ import {
   createUpstreamOAuthProvider,
   hasUpstreamOAuthTokens,
   UpstreamReauthRequiredError,
+  WagAuthError,
+  WagUpstreamAuthProvider,
 } from "../oauth/index.js";
 import {
   resolveRecordSecrets,
@@ -30,13 +32,23 @@ interface ConnectedUpstream {
   toolsCacheExpiresAt?: number;
 }
 
+export interface UpstreamMcpPoolWagAuthOptions {
+  apiUrl?: string;
+  profile?: string;
+  gatewayKey?: string;
+  agentId?: string;
+  brokerToken?: string;
+}
+
 export interface UpstreamMcpPoolOptions {
   samplingPolicies?: ReadonlyMap<string, SamplingGuardPolicy>;
   onSamplingBlocked?: (event: SamplingBlockedEvent) => void;
+  wagAuth?: UpstreamMcpPoolWagAuthOptions;
 }
 
 function isReconnectableError(error: unknown): boolean {
   if (error instanceof UpstreamReauthRequiredError) return false;
+  if (error instanceof WagAuthError) return false;
   const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
   return (
     msg.includes("closed") ||
@@ -56,8 +68,10 @@ export class UpstreamMcpPool {
   private readonly configs = new Map<string, LocalTargetConfig>();
   private readonly connections = new Map<string, ConnectedUpstream>();
   private readonly connecting = new Map<string, Promise<ConnectedUpstream>>();
+  private readonly wagProviders = new Map<string, WagUpstreamAuthProvider>();
   private readonly samplingPolicies: ReadonlyMap<string, SamplingGuardPolicy>;
   private readonly onSamplingBlocked?: (event: SamplingBlockedEvent) => void;
+  private readonly wagAuth?: UpstreamMcpPoolWagAuthOptions;
 
   constructor(
     targets: readonly LocalTargetConfig[],
@@ -68,6 +82,32 @@ export class UpstreamMcpPool {
     }
     this.samplingPolicies = options.samplingPolicies ?? new Map();
     this.onSamplingBlocked = options.onSamplingBlocked;
+    this.wagAuth = options.wagAuth;
+  }
+
+  private getOrCreateWagProvider(slug: string, cfg: LocalTargetConfig): WagUpstreamAuthProvider {
+    const existing = this.wagProviders.get(slug);
+    if (existing) {
+      return existing;
+    }
+    if (!cfg.url) {
+      throw new Error("Target " + slug + " missing url");
+    }
+    const provider = new WagUpstreamAuthProvider({
+      targetSlug: slug,
+      targetUrl: cfg.url,
+      audience: cfg.auth?.audience,
+      tokenEndpoint: cfg.auth?.token_endpoint,
+      scope: cfg.auth?.scope,
+      audTenant: cfg.auth?.aud_tenant,
+      apiUrl: this.wagAuth?.apiUrl,
+      profile: this.wagAuth?.profile,
+      gatewayKey: this.wagAuth?.gatewayKey,
+      agentId: this.wagAuth?.agentId,
+      brokerToken: this.wagAuth?.brokerToken,
+    });
+    this.wagProviders.set(slug, provider);
+    return provider;
   }
 
   getTargetSlugs(): string[] {
@@ -112,7 +152,7 @@ export class UpstreamMcpPool {
       // Never advertise `capabilities.sampling` by default (fail-closed against LLM hijacking).
       const targetSamplingPolicy = this.samplingPolicies.get(slug);
       const client = new Client(
-        { name: "agentregistrar-router", version: "0.3.0" },
+        { name: "agentregistrar-router", version: "0.4.0" },
         { capabilities: {} },
       );
 
@@ -135,28 +175,40 @@ export class UpstreamMcpPool {
           if (!cfg.url) throw new Error("Target " + slug + " missing url");
           // Resolve $VAR and vault URIs (keychain://, op://, bw://, bws://) strictly at runtime.
           const headers = await resolveRecordSecrets(cfg.headers);
-          const oauthCfg = (cfg as { auth?: { type?: string } }).auth;
-          const hasStoredTokens = hasUpstreamOAuthTokens(slug);
-          if (oauthCfg?.type === "oauth2" && !hasStoredTokens) {
-            throw new UpstreamReauthRequiredError(slug);
-          }
-          const useOAuth = oauthCfg?.type === "oauth2" || hasStoredTokens;
-          const authProvider = useOAuth
-            ? createUpstreamOAuthProvider({
-                targetSlug: slug,
-                serverUrl: cfg.url,
-                interactive: false,
-              })
-            : undefined;
+          const authCfg = cfg.auth;
+          if (authCfg?.type === "wag") {
+            const wagProvider = this.getOrCreateWagProvider(slug, cfg);
+            const transport = new StreamableHTTPClientTransport(new URL(cfg.url), {
+              fetch: wagProvider.createFetch(),
+              requestInit: Object.keys(headers).length > 0 ? { headers } : undefined,
+            });
+            transport.onclose = onDisconnect;
+            transport.onerror = onDisconnect;
+            closeTransport = () => transport.close();
+            await client.connect(transport);
+          } else {
+            const hasStoredTokens = hasUpstreamOAuthTokens(slug);
+            if (authCfg?.type === "oauth2" && !hasStoredTokens) {
+              throw new UpstreamReauthRequiredError(slug);
+            }
+            const useOAuth = authCfg?.type === "oauth2" || hasStoredTokens;
+            const authProvider = useOAuth
+              ? createUpstreamOAuthProvider({
+                  targetSlug: slug,
+                  serverUrl: cfg.url,
+                  interactive: false,
+                })
+              : undefined;
 
-          const transport = new StreamableHTTPClientTransport(new URL(cfg.url), {
-            ...(authProvider ? { authProvider } : {}),
-            requestInit: Object.keys(headers).length > 0 ? { headers } : undefined,
-          });
-          transport.onclose = onDisconnect;
-          transport.onerror = onDisconnect;
-          closeTransport = () => transport.close();
-          await client.connect(transport);
+            const transport = new StreamableHTTPClientTransport(new URL(cfg.url), {
+              ...(authProvider ? { authProvider } : {}),
+              requestInit: Object.keys(headers).length > 0 ? { headers } : undefined,
+            });
+            transport.onclose = onDisconnect;
+            transport.onerror = onDisconnect;
+            closeTransport = () => transport.close();
+            await client.connect(transport);
+          }
         } else {
           if (!cfg.command) throw new Error("Target " + slug + " missing stdio command");
           const env: Record<string, string> = {};
@@ -187,6 +239,9 @@ export class UpstreamMcpPool {
           throw new UpstreamReauthRequiredError(slug);
         }
         if (err instanceof UpstreamReauthRequiredError) {
+          throw err;
+        }
+        if (err instanceof WagAuthError) {
           throw err;
         }
         const safeMsg = scrubResolvedSecrets(
@@ -239,6 +294,9 @@ export class UpstreamMcpPool {
           this.evictConnection(slug, conn);
         }
         if (err instanceof UpstreamReauthRequiredError) {
+          throw err;
+        }
+        if (err instanceof WagAuthError) {
           throw err;
         }
         throw new Error(
@@ -392,6 +450,10 @@ export class UpstreamMcpPool {
   async closeAll(): Promise<void> {
     const entries = Array.from(this.connections.values());
     this.connections.clear();
+    for (const provider of this.wagProviders.values()) {
+      provider.invalidate();
+    }
+    this.wagProviders.clear();
     await Promise.allSettled(entries.map((e) => e.close()));
   }
 }

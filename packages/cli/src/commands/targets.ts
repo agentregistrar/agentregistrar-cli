@@ -25,6 +25,10 @@ import {
 import {
   authenticateMcpOAuth,
   deleteUpstreamOAuthRecord,
+  discoverTargetWagAuth,
+  WagAuthError,
+  WagUpstreamAuthProvider,
+  type TargetWagDiscoveryResult,
 } from "../oauth/index.js";
 import { printJson, renderTable } from "../output.js";
 import {
@@ -63,6 +67,11 @@ function printTargetsHelp(): void {
     "  --oauth-client-secret <s>  Pre-registered OAuth client_secret (supports $ENV_VAR / vault URI)",
     "  --oauth-redirect-port <p>  Fixed loopback callback port on 127.0.0.1:<port>/callback",
     "  --no-browser               Do not auto-open browser during --oauth flow (prints authorization URL)",
+    "  --wag                      Use Workload Authorization Grant (headless zero-key auth via RFC 7523)",
+    "  --aud <as_issuer>          Override WAG target Authorization Server issuer URL (with --wag)",
+    "  --scope <scopes>           Optional space-delimited OAuth scopes for WAG exchange (with --wag)",
+    "  --aud-tenant <id>          Optional target account/tenant claim aud_tenant (with --wag)",
+    "  --agent <id>               Optional Agent ID (agt_...) used for WAG introspection (with --wag)",
     "  --preset <mode>            Default posture: read-only | standard | strict (default: standard)",
     "  --slug <slug>              Target slug override (default: slugified <name>)",
     "  --name <display>           Human-readable target name",
@@ -490,6 +499,11 @@ export async function runTargetsCommand(
         "oauth-client-metadata-url": { type: "string" },
         "no-browser": { type: "boolean", default: false },
         "force-reauth": { type: "boolean", default: false },
+        wag: { type: "boolean", default: false },
+        aud: { type: "string" },
+        scope: { type: "string" },
+        "aud-tenant": { type: "string" },
+        agent: { type: "string" },
         preset: { type: "string" },
         slug: { type: "string" },
         name: { type: "string" },
@@ -574,6 +588,11 @@ export async function runTargetsCommand(
           addOAuthRedirectPort !== undefined ||
           parsed.values["oauth-client-metadata-url"]?.trim(),
       );
+    const useWag = parsed.values.wag;
+    const wagAudOverride = parsed.values.aud?.trim() || undefined;
+    const wagScope = parsed.values.scope?.trim() || undefined;
+    const wagAudTenant = parsed.values["aud-tenant"]?.trim() || undefined;
+    const wagAgentId = parsed.values.agent?.trim() || undefined;
     const vaultFlag = parsed.values.vault?.trim().toLowerCase();
 
     if (
@@ -589,11 +608,28 @@ export async function runTargetsCommand(
       );
     }
 
+    if (useOAuth && useWag) {
+      throw new CliError(
+        EXIT_USAGE,
+        "conflicting_auth_modes",
+        "Cannot combine --oauth and --wag on the same target.",
+        "Use --wag for headless Workload Authorization Grant auth, or --oauth for interactive OAuth 2.1.",
+      );
+    }
+
     if (useOAuth && transport !== "http") {
       throw new CliError(
         EXIT_USAGE,
         "oauth_requires_http",
         "--oauth can only be used with HTTP MCP targets.",
+      );
+    }
+
+    if (useWag && transport !== "http") {
+      throw new CliError(
+        EXIT_USAGE,
+        "wag_requires_http",
+        "--wag can only be used with HTTP MCP targets.",
       );
     }
 
@@ -678,8 +714,87 @@ export async function runTargetsCommand(
       }
     }
 
+    const settings = resolveCliSettings({
+      profile: globals.profile,
+      apiUrl: globals.apiUrl,
+      orgToken: globals.token,
+    });
+
     let oauthAuthConfig: LocalTargetAuthConfig | undefined;
-    if (useOAuth) {
+    let wagDiscovery: TargetWagDiscoveryResult | null = null;
+    let wagHintDetected = false;
+    let wagIntrospectAccessToken: string | null = null;
+
+    if (useWag) {
+      try {
+        wagDiscovery = await discoverTargetWagAuth(targetInput, {
+          audience: wagAudOverride,
+          timeoutMs,
+        });
+      } catch (err) {
+        if (err instanceof WagAuthError) {
+          throw new CliError(EXIT_USAGE, err.code, err.message, err.hint);
+        }
+        throw err;
+      }
+
+      if (!wagDiscovery.audience || !wagDiscovery.tokenEndpoint) {
+        throw new CliError(
+          EXIT_USAGE,
+          "wag_discovery_failed",
+          `Target '${targetInput}' did not expose RFC 9728 / RFC 8414 Authorization Server metadata (issuer and token_endpoint).`,
+          "Confirm the server serves /.well-known/oauth-protected-resource and /.well-known/oauth-authorization-server, or pass --aud <as_issuer>.",
+        );
+      }
+
+      if (!wagDiscovery.supportsJwtBearer && !wagDiscovery.supportsWagProfile) {
+        throw new CliError(
+          EXIT_USAGE,
+          "wag_not_supported",
+          `Authorization Server '${wagDiscovery.audience}' does not advertise WAG support (missing urn:ietf:params:oauth:grant-type:jwt-bearer / urn:ietf:params:oauth:grant-profile:wag).`,
+          "Use --oauth for interactive OAuth 2.1, or pass --header \"Authorization: Bearer $TOKEN\".",
+        );
+      }
+
+      // Store zero secrets on disk: only non-secret WAG routing metadata.
+      oauthAuthConfig = {
+        type: "wag",
+        audience: wagDiscovery.audience,
+        token_endpoint: wagDiscovery.tokenEndpoint,
+        ...(wagScope ? { scope: wagScope } : {}),
+        ...(wagAudTenant ? { aud_tenant: wagAudTenant } : {}),
+      };
+
+      const wagProvider = new WagUpstreamAuthProvider({
+        targetSlug: slug,
+        targetUrl: targetInput,
+        audience: wagDiscovery.audience,
+        tokenEndpoint: wagDiscovery.tokenEndpoint,
+        scope: wagScope,
+        audTenant: wagAudTenant,
+        apiUrl: settings.apiUrl,
+        profile: globals.profile,
+        gatewayKey: settings.gatewayKey,
+        agentId: wagAgentId ?? settings.defaultAgentId,
+        timeoutMs,
+      });
+
+      try {
+        wagIntrospectAccessToken = await wagProvider.getAccessToken(true);
+      } catch (err) {
+        if (err instanceof WagAuthError) {
+          throw new CliError(
+            err.status === 401 || err.status === 403 || err.code === "missing_broker_credentials"
+              ? EXIT_AUTH
+              : EXIT_ERROR,
+            err.code,
+            err.message,
+            err.hint,
+          );
+        }
+        throw err;
+      }
+    } else if (useOAuth) {
       if (dryRun) {
         oauthAuthConfig = {
           type: "oauth2",
@@ -715,8 +830,21 @@ export async function runTargetsCommand(
       oauthAuthConfig = { type: "static_headers" };
     }
 
+    // Even when --wag is omitted on HTTP targets, probe RFC 8414 metadata to surface a headless --wag hint.
+    if (!useWag && transport === "http") {
+      try {
+        wagDiscovery = await discoverTargetWagAuth(targetInput, {
+          timeoutMs: Math.min(timeoutMs, 5_000),
+          probeWwwAuthenticate: false,
+        });
+        wagHintDetected = wagDiscovery.supportsWagProfile;
+      } catch {
+        wagDiscovery = null;
+      }
+    }
+
     let resolvedIntrospectHeaders: Record<string, string> | undefined =
-      transport === "http" ? headers : undefined;
+      transport === "http" ? { ...headers } : undefined;
     let resolvedIntrospectEnv: Record<string, string> | undefined =
       transport === "stdio" ? envVars : undefined;
 
@@ -744,21 +872,59 @@ export async function runTargetsCommand(
       );
     }
 
+    if (wagIntrospectAccessToken && transport === "http") {
+      resolvedIntrospectHeaders = {
+        ...(resolvedIntrospectHeaders ?? {}),
+        Authorization: `Bearer ${wagIntrospectAccessToken}`,
+      };
+    }
+
     let parsedStdio: { command: string; args: string[] } | null = null;
     if (transport === "stdio") {
       parsedStdio = parseCommandLine(targetInput);
     }
 
-    const introspected = await introspectMcpTarget({
-      transport,
-      url: transport === "http" ? targetInput : undefined,
-      headers: resolvedIntrospectHeaders,
-      command: parsedStdio?.command,
-      args: parsedStdio?.args,
-      env: resolvedIntrospectEnv,
-      timeoutMs,
-      ...(useOAuth ? { oauthTargetSlug: slug } : {}),
-    });
+    let introspected: Awaited<ReturnType<typeof introspectMcpTarget>>;
+    try {
+      introspected = await introspectMcpTarget({
+        transport,
+        url: transport === "http" ? targetInput : undefined,
+        headers: resolvedIntrospectHeaders,
+        command: parsedStdio?.command,
+        args: parsedStdio?.args,
+        env: resolvedIntrospectEnv,
+        timeoutMs,
+        ...(useOAuth ? { oauthTargetSlug: slug } : {}),
+      });
+    } catch (err) {
+      if (
+        !useWag &&
+        transport === "http" &&
+        err instanceof CliError &&
+        err.code === "mcp_oauth_required"
+      ) {
+        if (!wagHintDetected) {
+          try {
+            wagDiscovery = await discoverTargetWagAuth(targetInput, {
+              timeoutMs: Math.min(timeoutMs, 5_000),
+              probeWwwAuthenticate: true,
+            });
+            wagHintDetected = wagDiscovery.supportsWagProfile;
+          } catch {
+            // Keep original error if WAG probe fails.
+          }
+        }
+        if (wagHintDetected) {
+          throw new CliError(
+            EXIT_AUTH,
+            "mcp_wag_or_oauth_required",
+            "Server returned HTTP 401 and advertises Workload Authorization Grant (WAG) support.",
+            `Run 'agentregistrar targets add ${slug} ${targetInput} --wag' for headless zero-key auth, or retry with --oauth.`,
+          );
+        }
+      }
+      throw err;
+    }
 
     const sanitizedCatalogTools: PdpCatalogToolInput[] = [];
     const localTools: LocalTargetToolSummary[] = [];
@@ -860,12 +1026,6 @@ export async function runTargetsCommand(
       tools: localTools,
       updated_at: new Date().toISOString(),
     };
-
-    const settings = resolveCliSettings({
-      profile: globals.profile,
-      apiUrl: globals.apiUrl,
-      orgToken: globals.token,
-    });
 
     let targetsFilePath = getTargetsStorePath();
     let controlPlaneTargetStatus = "skipped (dry-run)";
@@ -1023,6 +1183,7 @@ export async function runTargetsCommand(
         },
         local_targets_file: targetsFilePath,
         ...(oauthAuthConfig ? { auth: oauthAuthConfig } : {}),
+        ...(wagHintDetected ? { wag_supported: true } : {}),
         ...(vaultedReferences.length > 0
           ? { vaulted_secret_refs: vaultedReferences }
           : {}),
@@ -1059,6 +1220,13 @@ export async function runTargetsCommand(
           [
             ["Target", displayName + " (" + slug + ")"],
             ["Transport", transport],
+            ...(oauthAuthConfig?.type === "wag"
+              ? [
+                  ["Auth mode", "wag (headless zero-key auth)"],
+                  ["WAG audience", oauthAuthConfig.audience ?? "-"],
+                  ["WAG token endpoint", oauthAuthConfig.token_endpoint ?? "-"],
+                ]
+              : []),
             ["Total tools discovered", String(localTools.length)],
             ["Read-only tools", String(readOnlyCount)],
             ["Write / destructive tools", String(writeOrDestructiveCount)],
@@ -1071,6 +1239,11 @@ export async function runTargetsCommand(
           ],
         ) + "\n",
       );
+      if (wagHintDetected && !useWag) {
+        process.stdout.write(
+          `Hint: This MCP server advertises WAG (urn:ietf:params:oauth:grant-profile:wag). Re-run 'agentregistrar targets add ${slug} ${targetInput} --wag' for headless zero-key auth.\n`,
+        );
+      }
       if (vaultedReferences.length > 0) {
         process.stdout.write(
           `Stored ${vaultedReferences.length} secret(s) in vault (${vaultFlag}): ${vaultedReferences.join(", ")}\n`,

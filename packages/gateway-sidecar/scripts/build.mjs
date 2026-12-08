@@ -61,11 +61,17 @@ export declare const PDP_JWT_AUDIENCE = "agentregistrar:pdp";
 export declare const PDP_AGENT_TOKEN_TYP = "ar-agent+jwt";
 export declare const PDP_STEPUP_TOKEN_TYP = "ar-stepup+jwt";
 export declare const PDP_SNAPSHOT_JWT_TYP = "ar-pdp-snapshot+jwt";
+export declare const WAG_TYP = "oauth-wag+jwt";
+export declare const GW_ACCESS_TOKEN_TYP = "ar-gw-access+jwt";
+export declare const WAG_MAX_TTL_SECONDS = 900;
+export declare const WAG_MAX_CLOCK_SKEW_SECONDS = 60;
+export declare const CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS: readonly (string | null)[];
 
 export type PdpAccessMode = "read" | "write";
 export type PdpEffectiveAccessMode = "none" | "read" | "write";
 export type AgentOwnerType = "human" | "team";
-export type PropagationMode = "mode_a" | "mode_b" | "mode_c" | "none";
+export type PropagationMode = "mode_a" | "mode_b" | "mode_c" | "mode_d_wag" | "none";
+export type WorkloadIssuerProfile = "wag" | "claude_tag";
 export type PdpDecision = "allow" | "deny";
 export type PdpPolicyMode = "enforce" | "monitor";
 export type PolicyRuleScopeType = "org" | "team" | "agent";
@@ -185,6 +191,45 @@ export interface PdpSnapshotAgent {
   steward_sub: string | null;
   allowed_caller_subjects: string[];
   scopes: string[];
+  external_issuer_id?: string | null;
+  external_sub?: string | null;
+  external_platform?: string | null;
+}
+
+export interface PdpSnapshotPublicEs256Jwk {
+  kty: "EC";
+  crv: "P-256";
+  x: string;
+  y: string;
+  kid?: string;
+  alg?: "ES256";
+  use?: "sig";
+}
+
+export interface PdpSnapshotTrustedWorkloadIssuer {
+  id: string;
+  label: string;
+  profile: WorkloadIssuerProfile;
+  issuer_url: string;
+  jwks_uri?: string | null;
+  cached_jwks?: { keys: PdpSnapshotPublicEs256Jwk[] } | null;
+  cached_jwks_fetched_at?: string | null;
+  tenant_claim_name?: string | null;
+  tenant_claim_value?: string | null;
+  subject_prefix?: string | null;
+  expected_aud_tenant?: string | null;
+  default_team_id: string;
+  default_steward_human_id: string;
+  default_steward_sub?: string | null;
+  allowed_scopes: string[];
+  auto_provision_agents: boolean;
+  claim_team_map?: Record<string, string>;
+}
+
+export interface PdpSnapshotGatewayResource {
+  gateway_connection_id: string;
+  slug: string;
+  resource_uri: string;
 }
 
 export interface PdpSnapshotTargetTool {
@@ -233,6 +278,8 @@ export interface PdpSnapshotPayload {
   agents: PdpSnapshotAgent[];
   targets: PdpSnapshotTarget[];
   policy_rules: PdpSnapshotPolicyRule[];
+  trusted_workload_issuers?: PdpSnapshotTrustedWorkloadIssuer[];
+  gateway_resources?: PdpSnapshotGatewayResource[];
   expires_at?: string;
   max_staleness_seconds?: number;
   iat?: number;
@@ -256,6 +303,8 @@ export interface PdpEvaluateRequest {
   mode_b_agent_id?: string;
   header_agent_id?: string;
   agent_token?: string;
+  authorization_token?: string;
+  gateway_resource_uri?: string;
   stepup_token?: string;
   args_hash?: StepupArgsHash;
   requested_tool_arguments?: Record<string, unknown>;
@@ -282,6 +331,8 @@ export interface PdpExtAuthzMetadata {
   would_deny?: boolean;
   monitor_would_deny?: boolean;
   shadow_reason_code?: string | null;
+  external_iss?: string | null;
+  external_sub?: string | null;
 }
 
 export interface PdpEvaluateResponse extends PdpExtAuthzMetadata {
@@ -445,6 +496,24 @@ export interface VerifiedStepupTokenSignal {
   argsHash?: string | null;
 }
 
+export interface VerifiedModeDSignal {
+  present: boolean;
+  valid: boolean;
+  path?: "gateway_access_token" | "direct_wag" | null;
+  errorCode?: string | null;
+  agentId?: string | null;
+  orgId?: string | null;
+  trustedIssuerId?: string | null;
+  stewardSub?: string | null;
+  stewardHumanId?: string | null;
+  teamId?: string | null;
+  autoProvisionAgents?: boolean;
+  scopes?: readonly string[];
+  externalIss?: string | null;
+  externalSub?: string | null;
+  aud?: string | null;
+}
+
 export interface EvaluatePolicyInput {
   snapshot: PdpSnapshotPayload;
   callerSub: string;
@@ -457,6 +526,7 @@ export interface EvaluatePolicyInput {
   modeBAgentId?: string | null;
   headerAgentId?: string | null;
   agentToken?: VerifiedAgentTokenSignal | null;
+  modeDToken?: VerifiedModeDSignal | null;
   stepupToken?: VerifiedStepupTokenSignal | null;
   decisionId?: string;
 }
@@ -474,6 +544,9 @@ export interface ExtAuthzRequestSignals {
   headerAgentId: string | null;
   rawAgentToken: string | null;
   rawStepupToken: string | null;
+  rawAuthorizationToken?: string | null;
+  explicitAuthorizationToken?: boolean;
+  gatewayResourceUri?: string | null;
   requestedTool: string | null;
   requestedToolArguments?: Record<string, unknown> | null;
   argsHash?: string | null;
@@ -487,6 +560,14 @@ export interface ExtAuthzTokenVerifier {
   verifyStepupTokenSignal(
     rawToken: string | null | undefined,
   ): Promise<VerifiedStepupTokenSignal | null>;
+  verifyModeDTokenSignal?(params: {
+    rawToken: string | null | undefined;
+    snapshot: PdpSnapshotPayload;
+    hasOtherAgentSignal: boolean;
+    hasHumanSub: boolean;
+    explicitAuthorizationToken?: boolean;
+    gatewayResourceUri?: string | null;
+  }): Promise<VerifiedModeDSignal | null>;
 }
 
 export declare const ACCESS_RANK: Readonly<Record<PdpEffectiveAccessMode, number>>;
@@ -530,6 +611,14 @@ export declare class JwksVerifier implements ExtAuthzTokenVerifier {
   verifyStepupToken(jwt: string): Promise<PdpStepupTokenClaims>;
   verifyAgentTokenSignal(rawToken: string | null | undefined): Promise<VerifiedAgentTokenSignal | null>;
   verifyStepupTokenSignal(rawToken: string | null | undefined): Promise<VerifiedStepupTokenSignal | null>;
+  verifyModeDTokenSignal(params: {
+    rawToken: string | null | undefined;
+    snapshot: PdpSnapshotPayload;
+    hasOtherAgentSignal: boolean;
+    hasHumanSub: boolean;
+    explicitAuthorizationToken?: boolean;
+    gatewayResourceUri?: string | null;
+  }): Promise<VerifiedModeDSignal | null>;
 }
 
 export interface SnapshotSyncResult {

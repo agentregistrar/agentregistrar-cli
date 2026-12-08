@@ -1,6 +1,6 @@
 {
   "name": "@agentregistrar/cli",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Apache-2.0 CLI and customer-side MCP router (agentregistrar / arctl) for Agent Registrar: zero-account scan/wrap, local MCP target introspection, SQL and argument policy enforcement, shadow mode, shareable policy packs, client config sync, MPP request attestation, and org administration.",
   "license": "Apache-2.0",
   "private": false,

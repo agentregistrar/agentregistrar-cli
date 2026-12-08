@@ -20,7 +20,7 @@ import type {
   SqlDialect,
 } from "@agentregistrar/shared/schemas/pdp";
 import { hardenToolAnnotations } from "../mcp-introspect.js";
-import { UpstreamReauthRequiredError } from "../oauth/index.js";
+import { UpstreamReauthRequiredError, WagAuthError } from "../oauth/index.js";
 import type { PolicyMode } from "../policy-packs/index.js";
 import type { RouterAuditBatcher } from "./audit-batcher.js";
 import {
@@ -33,7 +33,10 @@ import {
   requestMcpUrlElicitation,
   type ElicitInputFn,
 } from "./elicitation.js";
-import type { RouterJwksVerifier } from "./jwt-verify.js";
+import type {
+  RouterJwksVerifier,
+  VerifiedInboundWagIdentity,
+} from "./jwt-verify.js";
 import { requestOsStepupApproval } from "./os-approve.js";
 import type { RouterSnapshotManager } from "./snapshot-client.js";
 import { requestAndWaitForStepup } from "./stepup-client.js";
@@ -398,19 +401,104 @@ export class VirtualMcpRouterEngine {
     snapTarget.tools = hydrated;
   }
 
+  private prepareInboundEvaluationContext(params: {
+    snapshot: PdpSnapshotPayload;
+    requestedAgentId: string;
+    inboundIdentity?: VerifiedInboundWagIdentity | null;
+    agentTokenSignal: VerifiedAgentTokenSignal | null;
+  }): {
+    evalSnapshot: PdpSnapshotPayload;
+    agentId: string;
+    callerSub: string;
+    callerScopes: string[];
+    agentTokenSignal: VerifiedAgentTokenSignal | null;
+  } {
+    const { snapshot, requestedAgentId, inboundIdentity, agentTokenSignal } = params;
+    if (!inboundIdentity) {
+      const { callerSub, callerScopes } = this.resolveCaller(snapshot, requestedAgentId);
+      return {
+        evalSnapshot: snapshot,
+        agentId: requestedAgentId,
+        callerSub,
+        callerScopes,
+        agentTokenSignal,
+      };
+    }
+
+    const evalSnapshot: PdpSnapshotPayload = inboundIdentity.syntheticAgent
+      ? {
+          ...snapshot,
+          agents: [...snapshot.agents, inboundIdentity.syntheticAgent],
+        }
+      : snapshot;
+    const matchedAgent =
+      evalSnapshot.agents.find((a) => a.id === inboundIdentity.agentId) ?? null;
+
+    // A cryptographically verified Mode D bearer token (`ar-gw-access+jwt` or ES256 WAG)
+    // satisfies `require_signed_agent_token` unless an explicit `X-Agent-Token` was supplied.
+    const effectiveAgentTokenSignal: VerifiedAgentTokenSignal | null =
+      agentTokenSignal ??
+      (matchedAgent
+        ? {
+            present: true,
+            valid: true,
+            agentId: matchedAgent.id,
+            orgId: evalSnapshot.org.id,
+            ownerType: matchedAgent.owner_type,
+            stewardSub:
+              matchedAgent.owner_type === "human"
+                ? matchedAgent.owner_human_sub
+                : (matchedAgent.steward_sub ?? inboundIdentity.stewardSub),
+          }
+        : null);
+
+    return {
+      evalSnapshot,
+      agentId: inboundIdentity.agentId,
+      callerSub: inboundIdentity.callerSub,
+      callerScopes: inboundIdentity.callerScopes,
+      agentTokenSignal: effectiveAgentTokenSignal,
+    };
+  }
+
+  private applyModeDAttribution(
+    evaluation: EvaluatePolicyResult,
+    inboundIdentity?: VerifiedInboundWagIdentity | null,
+  ): EvaluatePolicyResult {
+    if (!inboundIdentity) {
+      return evaluation;
+    }
+    return {
+      ...evaluation,
+      propagation_mode: inboundIdentity.propagationMode,
+      ...(inboundIdentity.externalIss
+        ? { external_iss: inboundIdentity.externalIss }
+        : {}),
+      ...(inboundIdentity.externalSub
+        ? { external_sub: inboundIdentity.externalSub }
+        : {}),
+    };
+  }
+
   async listTools(options: {
     agentId?: string;
     targetSlug?: string;
     prefixTools?: boolean;
     agentToken?: string | null;
+    inboundIdentity?: VerifiedInboundWagIdentity | null;
   } = {}): Promise<{ tools: McpToolDefinitionLike[]; stats: RouterListToolsStats }> {
     const snapshot = this.snapshotManager.getSnapshot();
     if (!snapshot) {
       throw new Error("pdp_snapshot_unavailable: fail-closed");
     }
-    const agentId = options.agentId ?? this.defaultAgentId;
-    const { callerSub, callerScopes } = this.resolveCaller(snapshot, agentId);
-    const agentTokenSignal = await this.verifyAgentToken(options.agentToken);
+    const rawAgentTokenSignal = await this.verifyAgentToken(options.agentToken);
+    const { evalSnapshot, agentId, callerSub, callerScopes, agentTokenSignal } =
+      this.prepareInboundEvaluationContext({
+        snapshot,
+        requestedAgentId: options.agentId ?? this.defaultAgentId,
+        inboundIdentity: options.inboundIdentity,
+        agentTokenSignal: rawAgentTokenSignal,
+      });
 
     const targetSlugs = options.targetSlug
       ? [options.targetSlug]
@@ -460,14 +548,17 @@ export class VirtualMcpRouterEngine {
 
       this.hydrateLocalTargetTools(snapshot, targetSlug, item.upstreamTools);
 
-      const evaluation = evaluatePolicy({
-        snapshot,
-        callerSub,
-        callerScopes,
-        targetSlug,
-        modeAAgentId: agentId,
-        agentToken: agentTokenSignal,
-      });
+      const evaluation = this.applyModeDAttribution(
+        evaluatePolicy({
+          snapshot: evalSnapshot,
+          callerSub,
+          callerScopes,
+          targetSlug,
+          modeAAgentId: agentId,
+          agentToken: agentTokenSignal,
+        }),
+        options.inboundIdentity,
+      );
 
       const snapTarget = snapshot.targets.find((t) => t.slug === targetSlug);
       const sqlToolNames = new Set<string>(
@@ -633,6 +724,7 @@ export class VirtualMcpRouterEngine {
     targetSlug?: string;
     agentToken?: string | null;
     stepupToken?: string | null;
+    inboundIdentity?: VerifiedInboundWagIdentity | null;
     clientCapabilities?: ClientCapabilities;
     elicitInput?: ElicitInputFn;
   }): Promise<RouterCallToolResult> {
@@ -658,8 +750,14 @@ export class VirtualMcpRouterEngine {
       );
     }
 
-    const agentId = params.agentId ?? this.defaultAgentId;
-    const { callerSub, callerScopes } = this.resolveCaller(snapshot, agentId);
+    const rawAgentTokenSignal = await this.verifyAgentToken(params.agentToken);
+    const { evalSnapshot, agentId, callerSub, callerScopes, agentTokenSignal } =
+      this.prepareInboundEvaluationContext({
+        snapshot,
+        requestedAgentId: params.agentId ?? this.defaultAgentId,
+        inboundIdentity: params.inboundIdentity,
+        agentTokenSignal: rawAgentTokenSignal,
+      });
     const { targetSlug, toolName } = resolved;
 
     // Lazily hydrate local target tool catalog if client invoked tools/call before tools/list.
@@ -684,7 +782,7 @@ export class VirtualMcpRouterEngine {
 
     const toolArgs = params.args ?? {};
     const argsHash = await computeToolArgsHash(toolArgs);
-    const rateLimits = resolveEffectiveRateLimits(snapshot, agentId, targetSlug);
+    const rateLimits = resolveEffectiveRateLimits(evalSnapshot, agentId, targetSlug);
 
     // Check loop breaker and calls/minute before policy evaluation; defer
     // writes/hour check until after SQL inspection so read-only SELECTs never
@@ -702,21 +800,23 @@ export class VirtualMcpRouterEngine {
       );
     }
 
-    const agentTokenSignal = await this.verifyAgentToken(params.agentToken);
     let stepupTokenSignal = await this.verifyStepupToken(params.stepupToken);
 
-    let evaluation: EvaluatePolicyResult = evaluatePolicy({
-      snapshot,
-      callerSub,
-      callerScopes,
-      targetSlug,
-      requestedTool: toolName,
-      requestedToolArguments: toolArgs,
-      argsHash,
-      modeAAgentId: agentId,
-      agentToken: agentTokenSignal,
-      stepupToken: stepupTokenSignal,
-    });
+    let evaluation: EvaluatePolicyResult = this.applyModeDAttribution(
+      evaluatePolicy({
+        snapshot: evalSnapshot,
+        callerSub,
+        callerScopes,
+        targetSlug,
+        requestedTool: toolName,
+        requestedToolArguments: toolArgs,
+        argsHash,
+        modeAAgentId: agentId,
+        agentToken: agentTokenSignal,
+        stepupToken: stepupTokenSignal,
+      }),
+      params.inboundIdentity,
+    );
 
     const shadowMonitor = isRuleMonitorMode(snapshot, evaluation, targetSlug, this.modeOverride);
     const isWrite = this.resolveEffectiveIsWrite(
@@ -806,18 +906,21 @@ export class VirtualMcpRouterEngine {
             tools: [toolName],
             argsHash,
           };
-          evaluation = evaluatePolicy({
-            snapshot,
-            callerSub,
-            callerScopes,
-            targetSlug,
-            requestedTool: toolName,
-            requestedToolArguments: toolArgs,
-            argsHash,
-            modeAAgentId: agentId,
-            agentToken: agentTokenSignal,
-            stepupToken: stepupTokenSignal,
-          });
+          evaluation = this.applyModeDAttribution(
+            evaluatePolicy({
+              snapshot: evalSnapshot,
+              callerSub,
+              callerScopes,
+              targetSlug,
+              requestedTool: toolName,
+              requestedToolArguments: toolArgs,
+              argsHash,
+              modeAAgentId: agentId,
+              agentToken: agentTokenSignal,
+              stepupToken: stepupTokenSignal,
+            }),
+            params.inboundIdentity,
+          );
         } else if (waitOutcome.status === "pending_approval") {
           this.auditBatcher.enqueue({ result: evaluation, targetSlug, requestedTool: toolName });
           this.circuitBreaker.recordOutcome(agentId, {
@@ -926,18 +1029,21 @@ export class VirtualMcpRouterEngine {
             tools: [toolName],
             argsHash,
           };
-          evaluation = evaluatePolicy({
-            snapshot,
-            callerSub,
-            callerScopes,
-            targetSlug,
-            requestedTool: toolName,
-            requestedToolArguments: toolArgs,
-            argsHash,
-            modeAAgentId: agentId,
-            agentToken: agentTokenSignal,
-            stepupToken: stepupTokenSignal,
-          });
+          evaluation = this.applyModeDAttribution(
+            evaluatePolicy({
+              snapshot: evalSnapshot,
+              callerSub,
+              callerScopes,
+              targetSlug,
+              requestedTool: toolName,
+              requestedToolArguments: toolArgs,
+              argsHash,
+              modeAAgentId: agentId,
+              agentToken: agentTokenSignal,
+              stepupToken: stepupTokenSignal,
+            }),
+            params.inboundIdentity,
+          );
         } else {
           const reasonMsg =
             localDenialReason ??
@@ -1031,6 +1137,17 @@ export class VirtualMcpRouterEngine {
         return textResult(
           {
             error: "upstream_reauth_required",
+            reason: err.message,
+            message: err.message,
+            target_slug: targetSlug,
+          },
+          true,
+        );
+      }
+      if (err instanceof WagAuthError) {
+        return textResult(
+          {
+            error: err.code,
             reason: err.message,
             message: err.message,
             target_slug: targetSlug,

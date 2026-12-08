@@ -6,6 +6,7 @@ import {
   generateAgentRegistrarYaml,
   generateFixMarkdown,
   generateServerReadmeMarkdown,
+  getCheckPointImpact,
   parseToolsListInput,
   redactStdioArgs,
   sanitizeHttpUrl,
@@ -407,8 +408,8 @@ function sortNonPassingChecks(checks: readonly ScoreCheckResult[]): ScoreCheckRe
     .filter((c) => !c.notEvaluated && (!c.passed || c.criticalFlag))
     .sort((a, b) => {
       if (a.criticalFlag !== b.criticalFlag) return a.criticalFlag ? -1 : 1;
-      const gainA = a.pointsMax - a.pointsAwarded;
-      const gainB = b.pointsMax - b.pointsAwarded;
+      const gainA = getCheckPointImpact(a);
+      const gainB = getCheckPointImpact(b);
       if (gainA !== gainB) return gainB - gainA;
       return a.id.localeCompare(b.id);
     });
@@ -477,10 +478,12 @@ function printTerminalReport(params: {
   if (fixes.length > 0) {
     process.stdout.write("\nFindings and maintainer fixes (highest point impact first):\n");
     for (const check of fixes) {
-      const gain = check.pointsMax - check.pointsAwarded;
+      const gain = getCheckPointImpact(check);
       const capSuffix = check.criticalFlag ? ", removes C+ cap" : "";
+      const ptsText =
+        check.pointsMax === 0 ? `+${gain} pts penalty removed` : `+${gain} pts`;
       process.stdout.write(
-        `  - [${check.severity}] ${check.title} (+${gain} pts${capSuffix}, ${check.id})\n`,
+        `  - [${check.severity}] ${check.title} (${ptsText}${capSuffix}, ${check.id})\n`,
       );
       process.stdout.write(`    ${check.summary}\n`);
       if (check.affectedTools.length > 0) {

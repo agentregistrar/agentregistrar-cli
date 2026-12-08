@@ -2,6 +2,8 @@
  * Gateway Control Plane v1 (Path A) — PDP, Policy Snapshot, Catalog Sync,
  * Sanitized Audit Ingest, and Org/Team/Gateway Portal Zod wire schemas.
  *
+ * SQL constraints and row interfaces live in `../db/types.ts` and
+ * `supabase/migrations/0042_gateway_control_plane_v1.sql`.
  */
 import { z } from "zod";
 import { ORG_API_KEY_SCOPES } from "../org/scopes";
@@ -30,7 +32,18 @@ export const PropagationModeSchema = z.enum([
   "mode_a",
   "mode_b",
   "mode_c",
+  "mode_d_wag",
   "none",
+]);
+export const WorkloadIssuerProfileSchema = z.enum(["wag", "claude_tag"]);
+export const OrgIssuerKeyStatusSchema = z.enum([
+  "active",
+  "retired",
+  "revoked",
+]);
+export const OrgTrustedWorkloadIssuerStatusSchema = z.enum([
+  "active",
+  "disabled",
 ]);
 export const GatewayPlatformSchema = z.enum([
   "agentgateway",
@@ -220,6 +233,8 @@ export const PdpEvaluateRequestSchema = z
     mode_b_agent_id: BoundedIdentifierSchema.optional(),
     header_agent_id: BoundedIdentifierSchema.optional(),
     agent_token: z.string().trim().min(1).max(4096).optional(),
+    authorization_token: z.string().trim().min(1).max(8192).optional(),
+    gateway_resource_uri: z.string().trim().min(1).max(2048).optional(),
     stepup_token: z.string().trim().min(1).max(4096).optional(),
     requested_tool_arguments: z.record(z.string(), z.unknown()).optional(),
     args_hash: StepupArgsHashSchema.optional(),
@@ -248,6 +263,8 @@ export const PdpExtAuthzMetadataSchema = z
     would_deny: z.boolean().optional(),
     monitor_would_deny: z.boolean().optional(),
     shadow_reason_code: BoundedIdentifierSchema.nullable().optional(),
+    external_iss: z.string().trim().min(1).max(2048).nullable().optional(),
+    external_sub: z.string().trim().min(1).max(512).nullable().optional(),
   })
   .strict();
 
@@ -346,6 +363,61 @@ export const PdpSnapshotAgentSchema = z
     steward_sub: BoundedSubjectSchema.nullable(),
     allowed_caller_subjects: z.array(BoundedSubjectSchema),
     scopes: z.array(BoundedIdentifierSchema),
+    external_issuer_id: z.string().uuid().nullable().optional(),
+    external_sub: z.string().trim().min(1).max(512).nullable().optional(),
+    external_platform: z.string().trim().min(1).max(64).nullable().optional(),
+  })
+  .strict();
+
+export const PdpSnapshotPublicEs256JwkSchema = z
+  .object({
+    kty: z.literal("EC"),
+    crv: z.literal("P-256"),
+    x: z.string().min(1),
+    y: z.string().min(1),
+    kid: z.string().min(1).max(256).optional(),
+    alg: z.literal("ES256").optional(),
+    use: z.literal("sig").optional(),
+  })
+  .strict();
+
+export const PdpSnapshotTrustedWorkloadIssuerSchema = z
+  .object({
+    id: z.string().uuid(),
+    label: z.string().min(1).max(128),
+    profile: WorkloadIssuerProfileSchema,
+    issuer_url: z.string().url().max(2048),
+    jwks_uri: z.string().url().max(2048).nullable().optional(),
+    cached_jwks: z
+      .object({
+        keys: z.array(PdpSnapshotPublicEs256JwkSchema),
+      })
+      .strict()
+      .nullable()
+      .optional(),
+    cached_jwks_fetched_at: z
+      .string()
+      .datetime({ offset: true })
+      .nullable()
+      .optional(),
+    tenant_claim_name: z.string().min(1).max(128).nullable().optional(),
+    tenant_claim_value: z.string().min(1).max(512).nullable().optional(),
+    subject_prefix: z.string().min(1).max(512).nullable().optional(),
+    expected_aud_tenant: z.string().min(1).max(256).nullable().optional(),
+    default_team_id: z.string().uuid(),
+    default_steward_human_id: z.string().uuid(),
+    default_steward_sub: BoundedSubjectSchema.nullable().optional(),
+    allowed_scopes: z.array(BoundedIdentifierSchema),
+    auto_provision_agents: z.boolean(),
+    claim_team_map: z.record(z.string(), z.string().uuid()).optional(),
+  })
+  .strict();
+
+export const PdpSnapshotGatewayResourceSchema = z
+  .object({
+    gateway_connection_id: z.string().uuid(),
+    slug: PdpSlugSchema,
+    resource_uri: z.string().url().max(2048),
   })
   .strict();
 
@@ -402,6 +474,12 @@ export const PdpSnapshotPayloadSchema = z
     agents: z.array(PdpSnapshotAgentSchema),
     targets: z.array(PdpSnapshotTargetSchema),
     policy_rules: z.array(PdpSnapshotPolicyRuleSchema),
+    trusted_workload_issuers: z
+      .array(PdpSnapshotTrustedWorkloadIssuerSchema)
+      .optional(),
+    gateway_resources: z
+      .array(PdpSnapshotGatewayResourceSchema)
+      .optional(),
   })
   .strict();
 
@@ -620,6 +698,54 @@ function normalizeOptionalHttpsUrl(
   return trimmed.replace(/\/+$/, "");
 }
 
+function normalizeOptionalResourceUri(
+  value: string | null | undefined,
+  ctx: z.RefinementCtx,
+): string | null {
+  if (value == null) return null;
+  const trimmed = value.trim();
+  if (trimmed === "") return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    ctx.addIssue({
+      code: "custom",
+      message: "resource_uri must be a valid https:// URL",
+    });
+    return z.NEVER;
+  }
+  if (parsed.protocol !== "https:" || !parsed.hostname) {
+    ctx.addIssue({
+      code: "custom",
+      message: "resource_uri must use https://",
+    });
+    return z.NEVER;
+  }
+  if (parsed.username || parsed.password) {
+    ctx.addIssue({
+      code: "custom",
+      message: "resource_uri cannot include credentials",
+    });
+    return z.NEVER;
+  }
+  if (parsed.hash || /\s/.test(trimmed)) {
+    ctx.addIssue({
+      code: "custom",
+      message: "resource_uri cannot include fragments or whitespace",
+    });
+    return z.NEVER;
+  }
+  if (trimmed.length > 2048) {
+    ctx.addIssue({
+      code: "custom",
+      message: "resource_uri must be at most 2048 characters",
+    });
+    return z.NEVER;
+  }
+  return trimmed.replace(/\/+$/, "");
+}
+
 export const CreateGatewayConnectionInputSchema = z
   .object({
     name: z.string().trim().min(1).max(128),
@@ -631,6 +757,11 @@ export const CreateGatewayConnectionInputSchema = z
       .nullable()
       .optional()
       .transform(normalizeOptionalHttpsUrl),
+    resource_uri: z
+      .string()
+      .nullable()
+      .optional()
+      .transform(normalizeOptionalResourceUri),
   })
   .strict();
 
@@ -883,6 +1014,11 @@ export type PdpEffectiveAccessMode = z.infer<
 >;
 export type AgentOwnerType = z.infer<typeof AgentOwnerTypeSchema>;
 export type PropagationMode = z.infer<typeof PropagationModeSchema>;
+export type WorkloadIssuerProfile = z.infer<typeof WorkloadIssuerProfileSchema>;
+export type OrgIssuerKeyStatus = z.infer<typeof OrgIssuerKeyStatusSchema>;
+export type OrgTrustedWorkloadIssuerStatus = z.infer<
+  typeof OrgTrustedWorkloadIssuerStatusSchema
+>;
 export type GatewayPlatform = z.infer<typeof GatewayPlatformSchema>;
 export type GatewayMode = z.infer<typeof GatewayModeSchema>;
 export type GatewayConnectionStatus = z.infer<
@@ -918,6 +1054,15 @@ export type PdpCatalogSyncRequest = z.infer<typeof PdpCatalogSyncRequestSchema>;
 export type PdpSnapshotOrg = z.infer<typeof PdpSnapshotOrgSchema>;
 export type PdpSnapshotTeam = z.infer<typeof PdpSnapshotTeamSchema>;
 export type PdpSnapshotAgent = z.infer<typeof PdpSnapshotAgentSchema>;
+export type PdpSnapshotPublicEs256Jwk = z.infer<
+  typeof PdpSnapshotPublicEs256JwkSchema
+>;
+export type PdpSnapshotTrustedWorkloadIssuer = z.infer<
+  typeof PdpSnapshotTrustedWorkloadIssuerSchema
+>;
+export type PdpSnapshotGatewayResource = z.infer<
+  typeof PdpSnapshotGatewayResourceSchema
+>;
 export type PdpSnapshotTargetTool = z.infer<typeof PdpSnapshotTargetToolSchema>;
 export type PdpSnapshotTarget = z.infer<typeof PdpSnapshotTargetSchema>;
 export type PdpSnapshotPolicyRule = z.infer<typeof PdpSnapshotPolicyRuleSchema>;

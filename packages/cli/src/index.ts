@@ -20,6 +20,7 @@ import { runSecretsCommand } from "./commands/secrets.js";
 import { runSyncCommand } from "./commands/sync.js";
 import { runTargetsCommand } from "./commands/targets.js";
 import { runTeamsCommand } from "./commands/teams.js";
+import { runWagCommand } from "./commands/wag.js";
 import { runUnwrapCommand, runWrapCommand } from "./commands/wrap.js";
 import {
   CliError,
@@ -29,7 +30,7 @@ import {
 } from "./exit-codes.js";
 import { printCliError } from "./output.js";
 
-const CLI_VERSION = "0.3.0";
+const CLI_VERSION = "0.4.0";
 
 function printRootHelp(): void {
   process.stdout.write([
@@ -59,6 +60,7 @@ function printRootHelp(): void {
     "  targets   Onboard and manage MCP server targets (list|add|auth|remove|create)",
     "  router    Run customer-side Virtual MCP Router (--stdio, --port 4310, or --local) with PDP/SQL/arg enforcement",
     "  sync      Write agentregistrar router MCP config for Cursor, Claude Code, Codex, VS Code, or OpenClaw",
+    "  wag       Workload Authorization Grant issuer info, mint, RFC 7523 exchange, and trusted issuers (info|mint|exchange|issuers)",
     "  attest    Mint an Ed25519 MPP request identity attestation for an API origin",
     "  policies  Manage, explain, diff, and apply access policies (list|set|delete|explain|export|diff|apply)",
     "  audit     Query decision and admin audit logs (decisions|admin)",
@@ -191,6 +193,9 @@ async function main(): Promise<void> {
         break;
       case "sync":
         exitCode = await runSyncCommand(subArgv, globals);
+        break;
+      case "wag":
+        exitCode = await runWagCommand(subArgv, globals);
         break;
       case "attest":
         exitCode = await runAttestCommand(subArgv, globals);

@@ -34,7 +34,12 @@ import { parseCsvList } from "../output.js";
 import type { PolicyMode } from "../policy-packs/index.js";
 import { RouterAuditBatcher } from "../router/audit-batcher.js";
 import { SlidingWindowCircuitBreaker } from "../router/circuit-breaker.js";
-import { RouterJwksVerifier } from "../router/jwt-verify.js";
+import {
+  InboundAuthError,
+  RouterJwksVerifier,
+  type RouterInboundAuthMode,
+  type VerifiedInboundWagIdentity,
+} from "../router/jwt-verify.js";
 import {
   VirtualMcpRouterEngine,
   type LocalApproveMode,
@@ -45,6 +50,7 @@ import { UpstreamMcpPool } from "../router/upstream-pool.js";
 interface RequestTokenContext {
   agentToken: string | null;
   stepupToken: string | null;
+  inboundIdentity: VerifiedInboundWagIdentity | null;
 }
 
 const httpRequestContext = new AsyncLocalStorage<RequestTokenContext>();
@@ -62,6 +68,8 @@ function printRouterHelp(): void {
     "  --stdio                    Run as local stdio MCP server (default if --port omitted)",
     "  --port <port>              Run as Streamable HTTP MCP server on 127.0.0.1:<port>",
     "  --listen <host:port>       Bind address and port for HTTP mode (e.g. 0.0.0.0:4310)",
+    "  --inbound-auth <mode>      Inbound HTTP MCP auth: none | wag | ar-as (default: none)",
+    "  --public-url <url>         Public HTTPS/HTTP resource URL for RFC 9728 metadata and aud checks",
     "  --targets <csv>            Comma-separated subset of target slugs from targets.json",
     "  --target <slug>            Single target slug (unprefixed tool names)",
     "  --caller <sub_or_email>    Caller subject override (default: AR_CALLER_SUB or agent owner)",
@@ -115,7 +123,7 @@ function createMcpServerForContext(
   },
 ): Server {
   const server = new Server(
-    { name: "agentregistrar-router", version: "0.3.0" },
+    { name: "agentregistrar-router", version: "0.4.0" },
     { capabilities: { tools: {}, resources: {}, prompts: {} } },
   );
 
@@ -124,16 +132,18 @@ function createMcpServerForContext(
     return {
       agentToken: reqCtx?.agentToken ?? ctx.agentToken ?? null,
       stepupToken: reqCtx?.stepupToken ?? ctx.stepupToken ?? null,
+      inboundIdentity: reqCtx?.inboundIdentity ?? null,
     };
   };
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const { agentToken } = getEffectiveTokens();
+    const { agentToken, inboundIdentity } = getEffectiveTokens();
     const { tools, stats } = await engine.listTools({
-      agentId: ctx.agentId,
+      agentId: inboundIdentity?.agentId ?? ctx.agentId,
       targetSlug: ctx.targetSlug,
       prefixTools: ctx.prefixTools,
       agentToken,
+      inboundIdentity,
     });
     process.stderr.write(
       "[agentregistrar router] tools/list filtered: " +
@@ -152,7 +162,7 @@ function createMcpServerForContext(
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { agentToken, stepupToken } = getEffectiveTokens();
+    const { agentToken, stepupToken, inboundIdentity } = getEffectiveTokens();
     const args =
       request.params.arguments && typeof request.params.arguments === "object"
         ? (request.params.arguments as Record<string, unknown>)
@@ -160,10 +170,11 @@ function createMcpServerForContext(
     const result = await engine.callTool({
       exposedName: request.params.name,
       args,
-      agentId: ctx.agentId,
+      agentId: inboundIdentity?.agentId ?? ctx.agentId,
       targetSlug: ctx.targetSlug,
       agentToken,
       stepupToken,
+      inboundIdentity,
       clientCapabilities: server.getClientCapabilities(),
       elicitInput: (elicitParams) => server.elicitInput(elicitParams),
     });
@@ -241,13 +252,60 @@ async function readJsonRequestBody(req: IncomingMessage): Promise<unknown> {
   return JSON.parse(text);
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders: Record<string, string> = {},
+): void {
   const json = JSON.stringify(body);
   res.writeHead(status, {
     "content-type": "application/json",
     "cache-control": "no-store",
+    ...extraHeaders,
   });
   res.end(json);
+}
+
+function extractBearerToken(headerValue: string | string[] | undefined): string | null {
+  const raw = Array.isArray(headerValue) ? headerValue[0] : headerValue;
+  if (typeof raw !== "string") return null;
+  const match = /^Bearer\s+(\S+)$/i.exec(raw.trim());
+  return match?.[1] ?? null;
+}
+
+function parseInboundAuthMode(raw: string | undefined): RouterInboundAuthMode {
+  const value = (raw ?? "none").trim().toLowerCase();
+  if (value === "none" || value === "wag" || value === "ar-as") {
+    return value;
+  }
+  throw new CliError(
+    EXIT_USAGE,
+    "invalid_inbound_auth",
+    `Invalid --inbound-auth '${String(raw)}'. Expected 'none', 'wag', or 'ar-as'.`,
+  );
+}
+
+function parsePublicUrl(raw: string | undefined): string | undefined {
+  if (!raw?.trim()) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    throw new CliError(
+      EXIT_USAGE,
+      "invalid_public_url",
+      `Invalid --public-url '${raw}'. Expected an http:// or https:// URL.`,
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new CliError(
+      EXIT_USAGE,
+      "invalid_public_url",
+      "--public-url must use https:// or http://.",
+    );
+  }
+  return parsed.toString().replace(/\/+$/, "");
 }
 
 export async function runRouterCommand(
@@ -264,6 +322,8 @@ export async function runRouterCommand(
       stdio: { type: "boolean", default: false },
       port: { type: "string" },
       listen: { type: "string" },
+      "inbound-auth": { type: "string", default: "none" },
+      "public-url": { type: "string" },
       targets: { type: "string" },
       target: { type: "string" },
       caller: { type: "string" },
@@ -326,11 +386,22 @@ export async function runRouterCommand(
   }
 
   const listenAddr = parseListenAddress(parsed.values.port, parsed.values.listen);
+  const inboundAuthMode = parseInboundAuthMode(parsed.values["inbound-auth"]);
+  const publicUrl = parsePublicUrl(parsed.values["public-url"]);
+
   if (parsed.values.stdio && listenAddr) {
     throw new CliError(
       EXIT_USAGE,
       "conflicting_transport",
       "Specify either --stdio or --port/--listen, not both.",
+    );
+  }
+
+  if (inboundAuthMode !== "none" && !listenAddr) {
+    throw new CliError(
+      EXIT_USAGE,
+      "inbound_auth_requires_http",
+      `--inbound-auth ${inboundAuthMode} requires HTTP mode (--port or --listen).`,
     );
   }
 
@@ -357,7 +428,11 @@ export async function runRouterCommand(
     parsed.values.agent?.trim() ||
     settings.defaultAgentId ||
     localPolicy?.agentId ||
-    (isLocalZeroAccount ? "agt_local" : undefined);
+    (isLocalZeroAccount
+      ? "agt_local"
+      : inboundAuthMode !== "none"
+        ? "agt_inbound_wag"
+        : undefined);
 
   if (!agentId) {
     throw new CliError(
@@ -472,6 +547,12 @@ export async function runRouterCommand(
       isLocalZeroAccount || offlineSnapshot || usePersonalOAuth ? undefined : settings.gatewayKey,
   });
   const upstreamPool = new UpstreamMcpPool(selectedTargets, {
+    wagAuth: {
+      apiUrl: settings.apiUrl,
+      profile: globals.profile,
+      gatewayKey: settings.gatewayKey,
+      agentId,
+    },
     onSamplingBlocked: () => {
       circuitBreaker.recordOutcome(agentId, {
         isWrite: true,
@@ -522,9 +603,61 @@ export async function runRouterCommand(
   };
 
   if (listenAddr) {
-    const sessions = new Map<string, { server: Server; transport: StreamableHTTPServerTransport }>();
+    const brokerBaseUrl = settings.apiUrl.replace(/\/+$/, "");
+    const listenerDisplayHost =
+      listenAddr.host === "0.0.0.0" || listenAddr.host === "::"
+        ? "127.0.0.1"
+        : listenAddr.host;
+    const listenerOrigin = `http://${listenerDisplayHost}:${listenAddr.port}`;
+    const effectiveResourceUrl = publicUrl ?? `${listenerOrigin}/mcp`;
+    const resourceMetadataOrigin = publicUrl
+      ? new URL(publicUrl).origin
+      : listenerOrigin;
+    const resourceMetadataUrl = `${resourceMetadataOrigin}/.well-known/oauth-protected-resource`;
+    const serveProtectedResourceMetadata =
+      Boolean(publicUrl) || inboundAuthMode !== "none";
+
+    const sessions = new Map<
+      string,
+      {
+        server: Server;
+        transport: StreamableHTTPServerTransport;
+        boundAgentId?: string;
+      }
+    >();
     const httpServer = createServer(async (req, res) => {
       const url = new URL(req.url ?? "/", "http://" + (req.headers.host ?? "127.0.0.1"));
+      if (
+        serveProtectedResourceMetadata &&
+        (url.pathname === "/.well-known/oauth-protected-resource" ||
+          url.pathname.startsWith("/.well-known/oauth-protected-resource/"))
+      ) {
+        if (req.method === "OPTIONS") {
+          res.writeHead(204, {
+            "access-control-allow-origin": "*",
+            "access-control-allow-methods": "GET, OPTIONS",
+            "access-control-allow-headers": "authorization, content-type",
+          });
+          res.end();
+          return;
+        }
+        if (req.method === "GET") {
+          sendJson(
+            res,
+            200,
+            {
+              resource: effectiveResourceUrl,
+              authorization_servers: [brokerBaseUrl],
+              bearer_methods_supported: ["header"],
+            },
+            {
+              "cache-control": "public, max-age=300",
+              "access-control-allow-origin": "*",
+            },
+          );
+          return;
+        }
+      }
       if (req.method === "GET" && url.pathname === "/healthz") {
         const st = snapshotManager.getStatus();
         sendJson(res, st.ready ? 200 : 503, st);
@@ -536,6 +669,8 @@ export async function runRouterCommand(
           local_mode: isLocalZeroAccount,
           policy_file: localPolicy?.filePath ?? null,
           mode: effectiveMode ?? "enforce",
+          inbound_auth: inboundAuthMode,
+          public_url: publicUrl ?? null,
           agent_id: agentId,
           targets: upstreamPool.getTargetSlugs(),
           audit_queue_size: auditBatcher.getQueueSize(),
@@ -555,6 +690,90 @@ export async function runRouterCommand(
         return;
       }
 
+      // Extract and immediately strip inbound Authorization header so it is never forwarded upstream.
+      const inboundBearerToken = extractBearerToken(req.headers.authorization);
+      if ("authorization" in req.headers) {
+        delete req.headers.authorization;
+      }
+
+      let inboundIdentity: VerifiedInboundWagIdentity | null = null;
+      if (inboundAuthMode !== "none") {
+        if (!inboundBearerToken) {
+          sendJson(
+            res,
+            401,
+            {
+              error: "unauthorized",
+              error_description: "Bearer token required.",
+            },
+            {
+              "www-authenticate": `Bearer resource_metadata="${resourceMetadataUrl}"`,
+            },
+          );
+          return;
+        }
+        const activeSnapshot = snapshotManager.getSnapshot();
+        if (!activeSnapshot) {
+          sendJson(res, 503, {
+            error: "pdp_snapshot_unavailable",
+            error_description: "Policy snapshot is missing or expired (fail-closed).",
+          });
+          return;
+        }
+        try {
+          inboundIdentity = await jwksVerifier.verifyInboundBearerToken(
+            inboundBearerToken,
+            {
+              mode: inboundAuthMode,
+              snapshot: activeSnapshot,
+              brokerIssuer: brokerBaseUrl,
+              expectedAudience: publicUrl,
+              fallbackDirectAudience: effectiveResourceUrl,
+              allowLiveJwksRefresh: !isLocalZeroAccount && !offlineSnapshot,
+            },
+          );
+        } catch (err) {
+          if (err instanceof InboundAuthError) {
+            sendJson(
+              res,
+              err.status,
+              {
+                error: err.code,
+                error_description: err.message,
+              },
+              err.status === 401
+                ? {
+                    "www-authenticate": `Bearer error="invalid_token", resource_metadata="${resourceMetadataUrl}"`,
+                  }
+                : {},
+            );
+            return;
+          }
+          sendJson(
+            res,
+            401,
+            {
+              error: "invalid_token",
+              error_description:
+                err instanceof Error ? err.message : "Inbound token verification failed.",
+            },
+            {
+              "www-authenticate": `Bearer error="invalid_token", resource_metadata="${resourceMetadataUrl}"`,
+            },
+          );
+          return;
+        }
+
+        if (route.agentId && route.agentId !== inboundIdentity.agentId) {
+          sendJson(res, 403, {
+            error: "agent_identity_mismatch",
+            error_description:
+              "Path agent_id does not match the verified Bearer token identity.",
+          });
+          return;
+        }
+      }
+
       const agentToken =
         typeof req.headers["x-agent-token"] === "string" ? req.headers["x-agent-token"] : null;
       const stepupToken =
@@ -565,9 +784,21 @@ export async function runRouterCommand(
       try {
         if (sessionId && sessions.has(sessionId)) {
           const existing = sessions.get(sessionId)!;
+          if (
+            existing.boundAgentId &&
+            inboundIdentity &&
+            existing.boundAgentId !== inboundIdentity.agentId
+          ) {
+            sendJson(res, 403, {
+              error: "session_agent_mismatch",
+              error_description: "MCP session belongs to a different verified agent.",
+            });
+            return;
+          }
           const body = req.method === "POST" ? await readJsonRequestBody(req) : undefined;
-          await httpRequestContext.run({ agentToken, stepupToken }, () =>
-            existing.transport.handleRequest(req, res, body),
+          await httpRequestContext.run(
+            { agentToken, stepupToken, inboundIdentity },
+            () => existing.transport.handleRequest(req, res, body),
           );
           return;
         }
@@ -575,14 +806,15 @@ export async function runRouterCommand(
         if (req.method === "POST") {
           const body = (await readJsonRequestBody(req)) as { method?: unknown } | undefined;
           const isInit = body && typeof body === "object" && body.method === "initialize";
+          const boundAgentId = inboundIdentity?.agentId;
           const transport = new StreamableHTTPServerTransport({
             sessionIdGenerator: isInit ? () => randomUUID() : undefined,
             onsessioninitialized: (sid) => {
-              sessions.set(sid, { server, transport });
+              sessions.set(sid, { server, transport, boundAgentId });
             },
           });
           const server = createMcpServerForContext(engine, {
-            agentId: route.agentId ?? agentId,
+            agentId: inboundIdentity?.agentId ?? route.agentId ?? agentId,
             targetSlug: route.targetSlug ?? singleTarget,
             prefixTools: route.prefixTools,
             agentToken,
@@ -592,8 +824,9 @@ export async function runRouterCommand(
             if (transport.sessionId) sessions.delete(transport.sessionId);
           };
           await server.connect(transport);
-          await httpRequestContext.run({ agentToken, stepupToken }, () =>
-            transport.handleRequest(req, res, body),
+          await httpRequestContext.run(
+            { agentToken, stepupToken, inboundIdentity },
+            () => transport.handleRequest(req, res, body),
           );
           if (!isInit) {
             await server.close();
@@ -624,6 +857,8 @@ export async function runRouterCommand(
             agentId +
             ", mode=" +
             (effectiveMode ?? "enforce") +
+            (inboundAuthMode !== "none" ? ", inbound_auth=" + inboundAuthMode : "") +
+            (publicUrl ? ", public_url=" + publicUrl : "") +
             (isLocalZeroAccount ? ", local" : "") +
             ", targets=" +
             upstreamPool.getTargetSlugs().join(",") +

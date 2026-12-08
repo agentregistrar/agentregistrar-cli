@@ -4,7 +4,7 @@ import type { AuditShipper } from "./audit-shipper.js";
 import { timingSafeEqualStrings, type SidecarConfig } from "./config.js";
 import {
   LegacyEvaluateRequestSchema,
-  PdpEvaluateRequestSchema,
+  SidecarEvaluateRequestSchema,
   type PdpEvaluateRequest,
 } from "./contracts.js";
 import {
@@ -76,7 +76,7 @@ function authorizeGatewayRequest(
 function normalizeEvaluateBody(
   rawBody: unknown,
 ): { ok: true; data: PdpEvaluateRequest } | { ok: false; message: string } {
-  const canonical = PdpEvaluateRequestSchema.safeParse(rawBody);
+  const canonical = SidecarEvaluateRequestSchema.safeParse(rawBody);
   if (canonical.success) {
     return { ok: true, data: canonical.data };
   }
@@ -196,6 +196,15 @@ export function createSidecarHttpApp(deps: HttpServerDeps): Hono {
       c.req.header("x-ar-mcp-target")?.trim() ||
       config.defaultMcpTarget;
 
+    const explicitModeDToken =
+      c.req.header("x-ar-authorization-token")?.trim() ||
+      c.req.header("x-ar-wag-token")?.trim() ||
+      null;
+    const rawAuthorizationToken =
+      explicitModeDToken ?? c.req.header("authorization") ?? null;
+    const gatewayResourceUri =
+      c.req.header("x-ar-gateway-resource-uri")?.trim() || null;
+
     const { result, targetSlug: resolvedTarget, requestedTool } =
       await evaluateExtAuthzSignals({
         snapshot: state.snapshot,
@@ -208,6 +217,9 @@ export function createSidecarHttpApp(deps: HttpServerDeps): Hono {
           headerAgentId: c.req.header("x-agent-id")?.trim() || null,
           rawAgentToken: c.req.header("x-agent-token") ?? null,
           rawStepupToken: c.req.header("x-stepup-token") ?? null,
+          rawAuthorizationToken,
+          explicitAuthorizationToken: Boolean(explicitModeDToken),
+          gatewayResourceUri,
           requestedTool: c.req.header("x-ar-requested-tool")?.trim() || null,
           targetSlug,
         },
@@ -268,9 +280,25 @@ export function createSidecarHttpApp(deps: HttpServerDeps): Hono {
     }
 
     const input = normalized.data;
-    const [agentToken, stepupToken] = await Promise.all([
+    const hasOtherAgentSignal = Boolean(
+      input.mode_a_agent_id ||
+        input.mode_b_agent_id ||
+        input.header_agent_id ||
+        input.agent_token,
+    );
+    const [agentToken, stepupToken, modeDToken] = await Promise.all([
       jwksVerifier.verifyAgentTokenSignal(input.agent_token),
       jwksVerifier.verifyStepupTokenSignal(input.stepup_token),
+      input.authorization_token
+        ? jwksVerifier.verifyModeDTokenSignal({
+            rawToken: input.authorization_token,
+            snapshot: state.snapshot,
+            hasOtherAgentSignal,
+            hasHumanSub: Boolean(input.caller_sub),
+            explicitAuthorizationToken: true,
+            gatewayResourceUri: input.gateway_resource_uri ?? null,
+          })
+        : Promise.resolve(null),
     ]);
 
     const computedArgsHash =
@@ -291,6 +319,7 @@ export function createSidecarHttpApp(deps: HttpServerDeps): Hono {
       modeBAgentId: input.mode_b_agent_id ?? null,
       headerAgentId: input.header_agent_id ?? null,
       agentToken,
+      modeDToken,
       stepupToken,
     });
 
@@ -300,7 +329,11 @@ export function createSidecarHttpApp(deps: HttpServerDeps): Hono {
       requestedTool: input.requested_tool ?? null,
     });
 
-    return jsonNoStore(toEvaluateResponse(result), 200);
+    return jsonNoStore(
+      toEvaluateResponse(result),
+      200,
+      buildExtAuthzHeaders(result),
+    );
   };
 
   app.post("/v1/decisions/evaluate", handleEvaluate);

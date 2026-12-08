@@ -342,7 +342,7 @@ export async function introspectMcpTarget(params: {
 }): Promise<IntrospectResult> {
   const timeoutMs = params.timeoutMs ?? 15_000;
   const client = new Client(
-    { name: "agentregistrar-cli", version: "0.3.0" },
+    { name: "agentregistrar-cli", version: "0.4.0" },
     { capabilities: {} },
   );
   // Fail-closed sampling guard during introspection as well.

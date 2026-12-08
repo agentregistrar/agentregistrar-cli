@@ -4,7 +4,7 @@
  * Zero Node, DB, or HTTP dependencies.
  */
 
-import { gradeColorForGrade, RUBRIC_VERSION } from "./rubric";
+import { getCheckPointImpact, gradeColorForGrade, RUBRIC_VERSION } from "./rubric";
 import type {
   GradeBadgeOptions,
   McpScoreReport,
@@ -148,8 +148,8 @@ function sortFixChecks(checks: readonly ScoreCheckResult[]): ScoreCheckResult[] 
     .filter((c) => !c.notEvaluated && (!c.passed || c.criticalFlag))
     .sort((a, b) => {
       if (a.criticalFlag !== b.criticalFlag) return a.criticalFlag ? -1 : 1;
-      const gainA = a.pointsMax - a.pointsAwarded;
-      const gainB = b.pointsMax - b.pointsAwarded;
+      const gainA = getCheckPointImpact(a);
+      const gainB = getCheckPointImpact(b);
       if (gainA !== gainB) return gainB - gainA;
       return a.id.localeCompare(b.id);
     });
@@ -246,10 +246,12 @@ export function generateFixMarkdown(
     lines.push("");
   } else {
     for (const check of fixChecks) {
-      const gain = check.pointsMax - check.pointsAwarded;
+      const gain = getCheckPointImpact(check);
       const capTag = check.criticalFlag ? ", removes C+ cap" : "";
+      const ptsLabel =
+        check.pointsMax === 0 ? `+${gain} pts penalty removed` : `+${gain} pts`;
       lines.push(
-        `- [ ] **${check.title}** (+${gain} pts${capTag}, \`${check.id}\`): ${check.summary}`,
+        `- [ ] **${check.title}** (${ptsLabel}${capTag}, \`${check.id}\`): ${check.summary}`,
       );
       if (check.affectedTools.length > 0) {
         lines.push(`  - Affected tools: ${formatAffectedToolsList(check.affectedTools)}`);
@@ -357,9 +359,11 @@ export function generateServerReadmeMarkdown(
     lines.push("");
   } else {
     for (const check of fixChecks) {
-      const gain = check.pointsMax - check.pointsAwarded;
+      const gain = getCheckPointImpact(check);
       const capTag = check.criticalFlag ? ", removes C+ cap" : "";
-      lines.push(`- **${check.title}** (+${gain} pts${capTag}, \`${check.id}\`): ${check.summary}`);
+      const ptsLabel =
+        check.pointsMax === 0 ? `+${gain} pts penalty removed` : `+${gain} pts`;
+      lines.push(`- **${check.title}** (${ptsLabel}${capTag}, \`${check.id}\`): ${check.summary}`);
       if (check.affectedTools.length > 0) {
         lines.push(`  - Affected tools: ${formatAffectedToolsList(check.affectedTools)}`);
       }

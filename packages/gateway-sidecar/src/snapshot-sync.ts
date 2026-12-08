@@ -8,6 +8,7 @@ import {
 } from "jose";
 import { z } from "zod";
 import type { SidecarConfig } from "./config.js";
+import type { VerifiedModeDSignal } from "@agentregistrar/broker-core/pdp/evaluate";
 import {
   PDP_AGENT_TOKEN_TYP,
   PDP_ES256_ALG,
@@ -20,8 +21,10 @@ import {
   PdpStepupTokenClaimsSchema,
   type PdpAgentTokenClaims,
   type PdpSnapshotPayload,
+  type PdpSnapshotPublicEs256Jwk,
   type PdpStepupTokenClaims,
 } from "./contracts.js";
+import { verifySidecarModeDToken } from "./mode-d.js";
 
 const JWKS_KEY_REFRESH_COOLDOWN_MS = 10_000;
 const MAX_FUTURE_CLOCK_SKEW_MS = 300_000;
@@ -56,6 +59,13 @@ interface CachedJwks {
   kids: Set<string>;
   fetchedAtMs: number;
 }
+
+interface CachedExternalIssuerJwks {
+  keys: PdpSnapshotPublicEs256Jwk[];
+  fetchedAtMs: number;
+}
+
+const EXTERNAL_ISSUER_JWKS_MAX_ENTRIES = 200;
 
 function isPublicEs256Jwk(candidate: Record<string, unknown>): candidate is JWK {
   if (candidate.kty !== "EC" || candidate.crv !== "P-256") {
@@ -97,6 +107,8 @@ export class JwksVerifier {
   private readonly config: SidecarConfig;
   private cached: CachedJwks | null = null;
   private inFlightFetch: Promise<CachedJwks> | null = null;
+  private readonly externalIssuerJwks = new Map<string, CachedExternalIssuerJwks>();
+  private readonly externalIssuerLastRefreshAttempt = new Map<string, number>();
 
   constructor(config: SidecarConfig) {
     this.config = config;
@@ -307,6 +319,77 @@ export class JwksVerifier {
         valid: false,
       };
     }
+  }
+
+  /**
+   * Non-throwing Mode D verifier for `ar-gw-access+jwt` (reusing the Broker
+   * ES256 JWKS cache) and direct inbound WAG / Claude Tag assertions (verified
+   * offline against `snapshot.trusted_workload_issuers[].cached_jwks`).
+   */
+  async verifyModeDTokenSignal(params: {
+    rawToken: string | null | undefined;
+    snapshot: PdpSnapshotPayload;
+    hasOtherAgentSignal: boolean;
+    hasHumanSub: boolean;
+    explicitAuthorizationToken?: boolean;
+    gatewayResourceUri?: string | null;
+  }): Promise<VerifiedModeDSignal | null> {
+    const brokerIssuer = this.config.tokenIssuer ?? this.config.controlPlaneUrl;
+    const configuredResourceUri =
+      params.gatewayResourceUri?.trim() ||
+      process.env.GATEWAY_RESOURCE_URI?.trim() ||
+      null;
+    const allowLiveRefresh =
+      (process.env.ALLOW_LIVE_WAG_JWKS_REFRESH ?? "").trim().toLowerCase() ===
+      "true";
+    const ttlMs = this.config.jwksCacheTtlSeconds * 1000;
+
+    return verifySidecarModeDToken({
+      rawToken: params.rawToken,
+      snapshot: params.snapshot,
+      hasOtherAgentSignal: params.hasOtherAgentSignal,
+      hasHumanSub: params.hasHumanSub,
+      explicitAuthorizationToken: params.explicitAuthorizationToken,
+      gatewayResourceUri: configuredResourceUri,
+      brokerIssuer,
+      getBrokerJwksForKid: (kid) => this.getJwksForKid(kid),
+      allowLiveIssuerJwksRefresh: allowLiveRefresh,
+      requestTimeoutMs: this.config.requestTimeoutMs,
+      getCachedIssuerJwks: (issuerId) => {
+        const entry = this.externalIssuerJwks.get(issuerId);
+        if (!entry) return null;
+        if (Date.now() - entry.fetchedAtMs >= ttlMs) {
+          this.externalIssuerJwks.delete(issuerId);
+          return null;
+        }
+        return entry.keys;
+      },
+      setCachedIssuerJwks: (issuerId, keys) => {
+        if (this.externalIssuerJwks.size >= EXTERNAL_ISSUER_JWKS_MAX_ENTRIES) {
+          this.externalIssuerJwks.clear();
+        }
+        this.externalIssuerJwks.set(issuerId, {
+          keys,
+          fetchedAtMs: Date.now(),
+        });
+      },
+      canRefreshIssuerJwks: (issuerId) => {
+        const nowMs = Date.now();
+        const lastAttempt =
+          this.externalIssuerLastRefreshAttempt.get(issuerId) ?? 0;
+        if (nowMs - lastAttempt < JWKS_KEY_REFRESH_COOLDOWN_MS) {
+          return false;
+        }
+        if (
+          this.externalIssuerLastRefreshAttempt.size >=
+          EXTERNAL_ISSUER_JWKS_MAX_ENTRIES
+        ) {
+          this.externalIssuerLastRefreshAttempt.clear();
+        }
+        this.externalIssuerLastRefreshAttempt.set(issuerId, nowMs);
+        return true;
+      },
+    });
   }
 }
 

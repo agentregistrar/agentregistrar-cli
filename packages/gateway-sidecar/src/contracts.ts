@@ -17,12 +17,15 @@ import {
   PdpSignedSnapshotEnvelopeSchema,
   PdpSlugSchema,
   PdpSnapshotAgentSchema,
+  PdpSnapshotGatewayResourceSchema,
   PdpSnapshotOrgSchema,
   PdpSnapshotPayloadSchema as SharedPdpSnapshotPayloadSchema,
   PdpSnapshotPolicyRuleSchema,
+  PdpSnapshotPublicEs256JwkSchema,
   PdpSnapshotTargetSchema,
   PdpSnapshotTargetToolSchema,
   PdpSnapshotTeamSchema,
+  PdpSnapshotTrustedWorkloadIssuerSchema,
   PdpSqlInspectionResultSchema,
   PdpSqlPolicySchema,
   PdpStepupContextSchema,
@@ -33,7 +36,16 @@ import {
   SqlStatementClassSchema,
   StepupArgsHashSchema,
   ToolCapabilityKindSchema,
+  WorkloadIssuerProfileSchema,
 } from "@agentregistrar/shared/schemas/pdp";
+import {
+  CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS,
+  GW_ACCESS_TOKEN_TYP,
+  WAG_MAX_CLOCK_SKEW_SECONDS,
+  WAG_MAX_TTL_SECONDS,
+  WAG_TYP,
+  isKnownSharedWagIssuer,
+} from "@agentregistrar/shared/constants/wag";
 
 /** ES256 algorithm identifier enforced across all Agent Registrar PDP JWTs. */
 export const PDP_ES256_ALG = "ES256";
@@ -49,6 +61,15 @@ export const PDP_STEPUP_TOKEN_TYP = "ar-stepup+jwt";
 
 /** JWS `typ` header for signed organization policy snapshots. */
 export const PDP_SNAPSHOT_JWT_TYP = "ar-pdp-snapshot+jwt";
+
+export {
+  CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS,
+  GW_ACCESS_TOKEN_TYP,
+  WAG_MAX_CLOCK_SKEW_SECONDS,
+  WAG_MAX_TTL_SECONDS,
+  WAG_TYP,
+  isKnownSharedWagIssuer,
+};
 
 const JWT_LIKE_PATTERN =
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/;
@@ -82,11 +103,14 @@ export {
   PdpSignedSnapshotEnvelopeSchema,
   PdpSlugSchema,
   PdpSnapshotAgentSchema,
+  PdpSnapshotGatewayResourceSchema,
   PdpSnapshotOrgSchema,
   PdpSnapshotPolicyRuleSchema,
+  PdpSnapshotPublicEs256JwkSchema,
   PdpSnapshotTargetSchema,
   PdpSnapshotTargetToolSchema,
   PdpSnapshotTeamSchema,
+  PdpSnapshotTrustedWorkloadIssuerSchema,
   PdpSqlInspectionResultSchema,
   PdpSqlPolicySchema,
   PdpStepupContextSchema,
@@ -97,7 +121,18 @@ export {
   SqlStatementClassSchema,
   StepupArgsHashSchema,
   ToolCapabilityKindSchema,
+  WorkloadIssuerProfileSchema,
 };
+
+export const SidecarEvaluateRequestSchema = PdpEvaluateRequestSchema.extend({
+  caller_sub: z.string().trim().max(256).default(""),
+}).refine(
+  (data) => data.caller_sub.length > 0 || Boolean(data.authorization_token),
+  {
+    message: "Either caller_sub or authorization_token is required.",
+    path: ["caller_sub"],
+  },
+);
 
 export const LegacyEvaluateRequestSchema = z
   .object({
@@ -178,11 +213,14 @@ export type {
   PdpRateLimits,
   PdpSignedSnapshotEnvelope,
   PdpSnapshotAgent,
+  PdpSnapshotGatewayResource,
   PdpSnapshotOrg,
   PdpSnapshotPolicyRule,
+  PdpSnapshotPublicEs256Jwk,
   PdpSnapshotTarget,
   PdpSnapshotTargetTool,
   PdpSnapshotTeam,
+  PdpSnapshotTrustedWorkloadIssuer,
   PdpSqlInspectionResult,
   PdpSqlPolicy,
   PdpStepupContext,
@@ -193,6 +231,7 @@ export type {
   SqlStatementClass,
   StepupArgsHash,
   ToolCapabilityKind,
+  WorkloadIssuerProfile,
 } from "@agentregistrar/shared/schemas/pdp";
 
 export type LegacyEvaluateRequest = z.infer<typeof LegacyEvaluateRequestSchema>;

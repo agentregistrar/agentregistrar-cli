@@ -1,6 +1,6 @@
 {
   "name": "@agentregistrar/gateway-sidecar",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Optional self-hostable in-VPC policy-sync sidecar and Envoy v3 extAuthz gRPC/HTTP PDP for Agent Registrar",
   "license": "Apache-2.0",
   "private": false,

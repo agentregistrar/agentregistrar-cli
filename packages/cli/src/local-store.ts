@@ -21,12 +21,20 @@ export type TargetPreset = "read-only" | "standard" | "strict";
 export type LocalTargetTransport = "http" | "stdio";
 
 export interface LocalTargetAuthConfig {
-  type: "none" | "static_headers" | "oauth2" | "client_credentials";
+  type: "none" | "static_headers" | "oauth2" | "client_credentials" | "wag";
   oauth_scopes?: string[];
   oauth_client_id?: string;
   oauth_issuer?: string;
   tokens_secret_ref?: string;
   client_secret_ref?: string;
+  /** Outbound WAG target AS issuer (`aud` claim in minted `oauth-wag+jwt`). */
+  audience?: string;
+  /** Outbound WAG target AS RFC 7523 token endpoint URL. */
+  token_endpoint?: string;
+  /** Optional space-delimited OAuth scope requested during WAG exchange. */
+  scope?: string;
+  /** Optional target account/tenant identifier (`aud_tenant` claim). */
+  aud_tenant?: string;
 }
 
 export interface LocalTargetToolSummary {

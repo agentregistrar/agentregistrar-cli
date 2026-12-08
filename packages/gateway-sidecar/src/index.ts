@@ -26,6 +26,7 @@ export {
   type ExtAuthzTokenVerifier,
   type ParsedModeAPath,
   type VerifiedAgentTokenSignal,
+  type VerifiedModeDSignal,
   type VerifiedStepupTokenSignal,
 } from "@agentregistrar/broker-core/pdp/evaluate";
 export * from "./grpc-server.js";

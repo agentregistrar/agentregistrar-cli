@@ -11,6 +11,7 @@ import {
   type IdeClientKind,
 } from "../ide-configs.js";
 import { introspectMcpTarget } from "../mcp-introspect.js";
+import { probeHttpMcpServer } from "../mcp-probe.js";
 import { parseCsvList, printJson, renderTable } from "../output.js";
 import {
   recommendPolicyPackForServer,
@@ -88,6 +89,8 @@ interface ScannedServerReport {
   projected_savings_percent: number;
   recommended_pack: string | null;
   secret_findings: string[];
+  supports_wag: boolean;
+  authorization_grant_profiles_supported: string[];
 }
 
 function estimateTokensAfterPack(params: {
@@ -200,9 +203,23 @@ export async function runScanCommand(
         projected_savings_percent: recPack?.estimated_token_savings_percent ?? 0,
         recommended_pack: recPack?.name ?? null,
         secret_findings: server.secretFindings,
+        supports_wag: false,
+        authorization_grant_profiles_supported: [],
       });
       continue;
     }
+
+    const httpProbePromise =
+      server.transport === "http" && server.url
+        ? probeHttpMcpServer({
+            url: server.url,
+            introspectLatencyMs: null,
+            authUsed: Boolean(
+              server.headers && Object.keys(server.headers).length > 0,
+            ),
+            timeoutMs,
+          }).catch(() => null)
+        : Promise.resolve(null);
 
     try {
       const introspected = await introspectMcpTarget({
@@ -280,6 +297,11 @@ export async function runScanCommand(
         transport: server.transport,
       });
 
+      const httpProbe = await httpProbePromise;
+      const supportsWag = httpProbe?.http.supportsWag ?? false;
+      const authorizationGrantProfilesSupported =
+        httpProbe?.http.authorizationGrantProfilesSupported ?? [];
+
       reports.push({
         client: server.client,
         config_path: server.configPath,
@@ -301,8 +323,14 @@ export async function runScanCommand(
         projected_savings_percent: savingsPct,
         recommended_pack: recPack?.name ?? null,
         secret_findings: server.secretFindings,
+        supports_wag: supportsWag,
+        authorization_grant_profiles_supported: authorizationGrantProfilesSupported,
       });
     } catch (err) {
+      const httpProbe = await httpProbePromise;
+      const supportsWag = httpProbe?.http.supportsWag ?? false;
+      const authorizationGrantProfilesSupported =
+        httpProbe?.http.authorizationGrantProfilesSupported ?? [];
       const recPack = recommendPolicyPackForServer({ slug: server.slug, endpoint });
       reports.push({
         client: server.client,
@@ -325,6 +353,8 @@ export async function runScanCommand(
         projected_savings_percent: recPack?.estimated_token_savings_percent ?? 0,
         recommended_pack: recPack?.name ?? null,
         secret_findings: server.secretFindings,
+        supports_wag: supportsWag,
+        authorization_grant_profiles_supported: authorizationGrantProfilesSupported,
       });
     }
   }
@@ -364,6 +394,7 @@ export async function runScanCommand(
     configs_found: configs.length,
     servers_found: reports.length,
     unwrapped_servers: reports.filter((r) => !r.already_wrapped).length,
+    wag_supported_servers: reports.filter((r) => r.supports_wag).length,
     introspected: !skipIntrospect,
     total_tools: totalTools,
     estimated_context_tokens: totalTokensBefore,
@@ -458,6 +489,20 @@ export async function runScanCommand(
       ],
     ) + "\n",
   );
+
+  const wagServers = reports.filter((r) => r.supports_wag);
+  if (wagServers.length > 0) {
+    process.stdout.write(
+      "\nWorkload Authorization Grant (WAG) support detected:\n" +
+        wagServers
+          .map(
+            (r) =>
+              `  - ${r.server_name}: WAG supported (headless zero-key auth available via --wag)`,
+          )
+          .join("\n") +
+        "\n",
+    );
+  }
 
   const secretRows = reports.flatMap((r) =>
     r.secret_findings.map((f) => `  - ${r.server_name} (${r.config_path}): ${f}`),

@@ -212,6 +212,40 @@ export interface VerifiedStepupTokenSignal {
   argsHash?: string | null;
 }
 
+/** Pre-verified Mode D (`mode_d_wag`) signal passed into {@link evaluatePolicy}. */
+export interface VerifiedModeDSignal {
+  /** True when a Mode D gateway access token or direct WAG was detected. */
+  present: boolean;
+  /** True iff cryptographic signature, issuer, audience, claims, and expiry verified. */
+  valid: boolean;
+  /** Mode D verification path (`ar-gw-access+jwt` vs direct inbound WAG). */
+  path?: "gateway_access_token" | "direct_wag" | null;
+  /** Canonical PDP deny reason code when `valid === false`. */
+  errorCode?: string | null;
+  /** Resolved Agent Registrar `agent_id` (`agt_*`), if matched/asserted. */
+  agentId?: string | null;
+  /** Verified organization UUID (`org_id`). */
+  orgId?: string | null;
+  /** Matched `org_trusted_workload_issuers.id` UUID (Path D2). */
+  trustedIssuerId?: string | null;
+  /** Accountable human steward subject (`steward_sub`). */
+  stewardSub?: string | null;
+  /** Accountable human steward UUID (`default_steward_human_id`, Path D2). */
+  stewardHumanId?: string | null;
+  /** Default or claim-mapped team UUID (`default_team_id` / `claim_team_map`, Path D2). */
+  teamId?: string | null;
+  /** Whether the matched Path D2 issuer allows unsynced read-safe auto-provisioned evaluation. */
+  autoProvisionAgents?: boolean;
+  /** Effective granted scopes from the verified token (or intersected with `issuer.allowed_scopes`). */
+  scopes?: readonly string[];
+  /** External workload issuer URL (`external_iss` / `iss`). */
+  externalIss?: string | null;
+  /** External workload subject (`external_sub` / `sub`). */
+  externalSub?: string | null;
+  /** Verified audience string (`aud`). */
+  aud?: string | null;
+}
+
 /** Input contract for pure {@link evaluatePolicy}. */
 export interface EvaluatePolicyInput {
   snapshot: PdpSnapshotPayload;
@@ -226,6 +260,7 @@ export interface EvaluatePolicyInput {
   modeBAgentId?: string | null;
   headerAgentId?: string | null;
   agentToken?: VerifiedAgentTokenSignal | null;
+  modeDToken?: VerifiedModeDSignal | null;
   stepupToken?: VerifiedStepupTokenSignal | null;
   /** Optional pre-generated decision ID (defaults to `dec_<uuid>`). */
   decisionId?: string;
@@ -246,6 +281,12 @@ export interface ExtAuthzRequestSignals {
   headerAgentId: string | null;
   rawAgentToken: string | null;
   rawStepupToken: string | null;
+  /** Optional inbound `Authorization: Bearer <jwt>` or `X-Ar-Wag-Token` for Mode D. */
+  rawAuthorizationToken?: string | null;
+  /** True when `rawAuthorizationToken` came from an explicit Mode D field/header. */
+  explicitAuthorizationToken?: boolean;
+  /** Optional canonical gateway resource URI enforced against Mode D `aud`. */
+  gatewayResourceUri?: string | null;
   requestedTool: string | null;
   requestedToolArguments?: Record<string, unknown> | null;
   argsHash?: string | null;
@@ -260,6 +301,14 @@ export interface ExtAuthzTokenVerifier {
   verifyStepupTokenSignal(
     rawToken: string | null | undefined,
   ): Promise<VerifiedStepupTokenSignal | null>;
+  verifyModeDTokenSignal?(params: {
+    rawToken: string | null | undefined;
+    snapshot: PdpSnapshotPayload;
+    hasOtherAgentSignal: boolean;
+    hasHumanSub: boolean;
+    explicitAuthorizationToken?: boolean;
+    gatewayResourceUri?: string | null;
+  }): Promise<VerifiedModeDSignal | null>;
 }
 
 interface ComposedSqlPolicy {
@@ -310,6 +359,8 @@ function buildDenyResult(params: {
   matchedRuleId?: string | null;
   sqlInspection?: PdpSqlInspectionResult | null;
   stepupContext?: PdpStepupContext | null;
+  externalIss?: string | null;
+  externalSub?: string | null;
 }): EvaluatePolicyResult {
   const result: EvaluatePolicyResult = {
     decision: "deny",
@@ -339,6 +390,12 @@ function buildDenyResult(params: {
   }
   if (params.stepupContext !== undefined) {
     result.stepup_context = params.stepupContext;
+  }
+  if (params.externalIss) {
+    result.external_iss = params.externalIss;
+  }
+  if (params.externalSub) {
+    result.external_sub = params.externalSub;
   }
   return result;
 }
@@ -542,6 +599,9 @@ function evaluateTargetPermissions(params: {
   agent: PdpSnapshotAgent;
   team: PdpSnapshotTeam | null;
   callerScopeSet: Set<string>;
+  hasExplicitCallerScopes: boolean;
+  modeDScopes?: readonly string[] | null;
+  modeDAccessCeiling?: PdpEffectiveAccessMode | null;
   targetSlug: string;
   target: PdpSnapshotTarget | null;
   includeMonitor?: boolean;
@@ -557,12 +617,37 @@ function evaluateTargetPermissions(params: {
   const { snapshot, agent, team, callerScopeSet, targetSlug, target } = params;
   const includeMonitor = params.includeMonitor ?? true;
 
-  // Layer 1: caller scopes (`<target>:write` > `<target>:read` > `none`).
+  // Layer 1: caller scopes (`<target>:write` > `<target>:read` > `none`),
+  // intersected with verified Mode D WAG / gateway token scopes when present.
   let callerAccess: PdpEffectiveAccessMode = "none";
   if (callerScopeSet.has(`${targetSlug}:write`)) {
     callerAccess = "write";
   } else if (callerScopeSet.has(`${targetSlug}:read`)) {
     callerAccess = "read";
+  }
+
+  if (params.modeDScopes) {
+    const modeDScopeSet = normalizeScopes(params.modeDScopes);
+    let modeDAccess: PdpEffectiveAccessMode = "none";
+    if (
+      modeDScopeSet.has(`${targetSlug}:write`) ||
+      modeDScopeSet.has("mcp:tools") ||
+      modeDScopeSet.has("mcp:tools:write")
+    ) {
+      modeDAccess = "write";
+    } else if (
+      modeDScopeSet.has(`${targetSlug}:read`) ||
+      modeDScopeSet.has("mcp:tools:read")
+    ) {
+      modeDAccess = "read";
+    }
+    callerAccess = params.hasExplicitCallerScopes
+      ? minAccessMode(callerAccess, modeDAccess)
+      : modeDAccess;
+  }
+
+  if (params.modeDAccessCeiling) {
+    callerAccess = minAccessMode(callerAccess, params.modeDAccessCeiling);
   }
 
   const orgMode: PdpPolicyMode = snapshot.org.mode ?? "enforce";
@@ -910,12 +995,55 @@ export function evaluatePolicy(
 ): EvaluatePolicyResult {
   const decisionId =
     input.decisionId?.trim() || `dec_${globalThis.crypto.randomUUID()}`;
-  const callerSub = input.callerSub.trim();
+  const explicitCallerSub = input.callerSub.trim();
   const targetSlug = input.targetSlug.trim();
   const requestedTool = input.requestedTool?.trim() || null;
   const policyVersion = input.snapshot.org.policy_version ?? null;
+  const modeDToken = input.modeDToken ?? null;
+  const externalIss = modeDToken?.externalIss?.trim() || null;
+  const externalSub = modeDToken?.externalSub?.trim() || null;
 
-  if (!callerSub) {
+  // 0. Validate Mode D (`mode_d_wag`) signal before identity resolution.
+  if (modeDToken?.present && !modeDToken.valid) {
+    return buildDenyResult({
+      decisionId,
+      reasonCode: modeDToken.errorCode?.trim() || "invalid_wag_token",
+      agentId: null,
+      agentStatus: null,
+      ownerType: null,
+      humanSub: explicitCallerSub,
+      stewardSub: null,
+      stewardHumanId: null,
+      propagationMode: "mode_d_wag",
+      policyVersion,
+      externalIss,
+      externalSub,
+    });
+  }
+
+  if (
+    modeDToken?.present &&
+    modeDToken.valid &&
+    modeDToken.orgId &&
+    modeDToken.orgId !== input.snapshot.org.id
+  ) {
+    return buildDenyResult({
+      decisionId,
+      reasonCode: "wag_org_mismatch",
+      agentId: modeDToken.agentId?.trim() || null,
+      agentStatus: null,
+      ownerType: null,
+      humanSub: explicitCallerSub,
+      stewardSub: null,
+      stewardHumanId: null,
+      propagationMode: "mode_d_wag",
+      policyVersion,
+      externalIss,
+      externalSub,
+    });
+  }
+
+  if (!explicitCallerSub && !modeDToken?.present) {
     return buildDenyResult({
       decisionId,
       reasonCode: "missing_human_identity",
@@ -939,7 +1067,7 @@ export function evaluatePolicy(
       agentId: null,
       agentStatus: null,
       ownerType: null,
-      humanSub: callerSub,
+      humanSub: explicitCallerSub,
       stewardSub: null,
       stewardHumanId: null,
       propagationMode: "mode_c",
@@ -956,7 +1084,7 @@ export function evaluatePolicy(
         agentId: null,
         agentStatus: null,
         ownerType: null,
-        humanSub: callerSub,
+        humanSub: explicitCallerSub,
         stewardSub: null,
         stewardHumanId: null,
         propagationMode: "mode_c",
@@ -970,7 +1098,7 @@ export function evaluatePolicy(
         agentId: tokenAgentId,
         agentStatus: null,
         ownerType: null,
-        humanSub: callerSub,
+        humanSub: explicitCallerSub,
         stewardSub: null,
         stewardHumanId: null,
         propagationMode: "mode_c",
@@ -979,7 +1107,7 @@ export function evaluatePolicy(
     }
   }
 
-  // 2. Collect non-empty agent identity candidates across Mode A / B / C.
+  // 2. Collect non-empty agent identity candidates across Mode A / B / C / D.
   const modeA = input.modeAAgentId?.trim() || "";
   const modeB = input.modeBAgentId?.trim() || "";
   const headerId = input.headerAgentId?.trim() || "";
@@ -1003,140 +1131,347 @@ export function evaluatePolicy(
     candidates.push({ mode: "mode_c", id: tokenId });
   }
 
-  if (candidates.length === 0) {
-    return buildDenyResult({
-      decisionId,
-      reasonCode: "missing_agent_identity",
-      agentId: null,
-      agentStatus: null,
-      ownerType: null,
-      humanSub: callerSub,
-      stewardSub: null,
-      stewardHumanId: null,
-      propagationMode: "none",
-      policyVersion,
-    });
+  const isModeDActive = Boolean(modeDToken?.present && modeDToken.valid);
+  let propagationMode: PropagationMode;
+  let agent: PdpSnapshotAgent | null = null;
+  let isUnsyncedModeDAgent = false;
+  let modeDAccessCeiling: PdpEffectiveAccessMode | null = null;
+  let modeDScopes: readonly string[] | null = null;
+  let resolvedExternalIss: string | null = externalIss;
+  let resolvedExternalSub: string | null = externalSub;
+
+  if (isModeDActive && modeDToken) {
+    propagationMode = "mode_d_wag";
+    modeDScopes = modeDToken.scopes ?? [];
+
+    if (modeDToken.path === "gateway_access_token") {
+      const gwAgentId = modeDToken.agentId?.trim() || "";
+      if (!gwAgentId) {
+        return buildDenyResult({
+          decisionId,
+          reasonCode: "invalid_wag_token",
+          agentId: null,
+          agentStatus: null,
+          ownerType: null,
+          humanSub: explicitCallerSub,
+          stewardSub: modeDToken.stewardSub ?? null,
+          stewardHumanId: null,
+          propagationMode,
+          policyVersion,
+          externalIss: resolvedExternalIss,
+          externalSub: resolvedExternalSub,
+        });
+      }
+
+      if (candidates.some((c) => c.id !== gwAgentId)) {
+        return buildDenyResult({
+          decisionId,
+          reasonCode: "agent_identity_mismatch",
+          agentId: null,
+          agentStatus: null,
+          ownerType: null,
+          humanSub: explicitCallerSub,
+          stewardSub: modeDToken.stewardSub ?? null,
+          stewardHumanId: null,
+          propagationMode,
+          policyVersion,
+          externalIss: resolvedExternalIss,
+          externalSub: resolvedExternalSub,
+        });
+      }
+
+      agent =
+        input.snapshot.agents.find((entry) => entry.id === gwAgentId) ?? null;
+      if (!agent) {
+        // Path D1 fail-closed kill-switch: missing or revoked agent blocks immediately.
+        return buildDenyResult({
+          decisionId,
+          reasonCode: "agent_revoked",
+          agentId: gwAgentId,
+          agentStatus: "revoked",
+          ownerType: null,
+          humanSub: explicitCallerSub || modeDToken.stewardSub?.trim() || "",
+          stewardSub: modeDToken.stewardSub ?? null,
+          stewardHumanId: null,
+          propagationMode,
+          policyVersion,
+          externalIss: resolvedExternalIss,
+          externalSub: resolvedExternalSub,
+        });
+      }
+
+      if (!resolvedExternalSub && agent.external_sub) {
+        resolvedExternalSub = agent.external_sub;
+      }
+    } else {
+      // Path D2: Direct inbound WAG mapped by `(external_issuer_id, external_sub)`.
+      const directAgentId = modeDToken.agentId?.trim() || "";
+      agent = directAgentId
+        ? (input.snapshot.agents.find((entry) => entry.id === directAgentId) ??
+          null)
+        : modeDToken.trustedIssuerId && resolvedExternalSub
+          ? (input.snapshot.agents.find(
+              (entry) =>
+                entry.external_issuer_id === modeDToken.trustedIssuerId &&
+                entry.external_sub === resolvedExternalSub,
+            ) ?? null)
+          : null;
+
+      if (candidates.length > 0) {
+        if (!agent || candidates.some((c) => c.id !== agent!.id)) {
+          return buildDenyResult({
+            decisionId,
+            reasonCode: "agent_identity_mismatch",
+            agentId: null,
+            agentStatus: null,
+            ownerType: null,
+            humanSub: explicitCallerSub,
+            stewardSub: modeDToken.stewardSub ?? null,
+            stewardHumanId: modeDToken.stewardHumanId ?? null,
+            propagationMode,
+            policyVersion,
+            externalIss: resolvedExternalIss,
+            externalSub: resolvedExternalSub,
+          });
+        }
+      }
+
+      if (!agent) {
+        if (!modeDToken.autoProvisionAgents) {
+          return buildDenyResult({
+            decisionId,
+            reasonCode: "agent_not_found",
+            agentId: null,
+            agentStatus: null,
+            ownerType: null,
+            humanSub: explicitCallerSub || modeDToken.stewardSub?.trim() || "",
+            stewardSub: modeDToken.stewardSub ?? null,
+            stewardHumanId: modeDToken.stewardHumanId ?? null,
+            propagationMode,
+            policyVersion,
+            externalIss: resolvedExternalIss,
+            externalSub: resolvedExternalSub,
+          });
+        }
+
+        const defaultStewardSub = modeDToken.stewardSub?.trim() || "";
+        const defaultStewardHumanId = modeDToken.stewardHumanId?.trim() || "";
+        const defaultTeamId = modeDToken.teamId?.trim() || "";
+        if (!defaultStewardSub || !defaultStewardHumanId || !defaultTeamId) {
+          return buildDenyResult({
+            decisionId,
+            reasonCode: "missing_accountable_steward",
+            agentId: null,
+            agentStatus: null,
+            ownerType: "team",
+            humanSub: explicitCallerSub || defaultStewardSub,
+            stewardSub: null,
+            stewardHumanId: defaultStewardHumanId || null,
+            propagationMode,
+            policyVersion,
+            externalIss: resolvedExternalIss,
+            externalSub: resolvedExternalSub,
+          });
+        }
+
+        const mappedTeam =
+          input.snapshot.teams.find((entry) => entry.id === defaultTeamId) ??
+          null;
+        if (!mappedTeam) {
+          return buildDenyResult({
+            decisionId,
+            reasonCode: "owner_mismatch",
+            agentId: null,
+            agentStatus: null,
+            ownerType: "team",
+            humanSub: explicitCallerSub || defaultStewardSub,
+            stewardSub: defaultStewardSub,
+            stewardHumanId: defaultStewardHumanId,
+            propagationMode,
+            policyVersion,
+            externalIss: resolvedExternalIss,
+            externalSub: resolvedExternalSub,
+          });
+        }
+
+        // Unseen auto-provisioned Path D2 agent: evaluate in fail-closed read-safe
+        // mode under default team + accountable steward + org ceilings until synced.
+        isUnsyncedModeDAgent = true;
+        modeDAccessCeiling = "read";
+        agent = {
+          id: "",
+          slug: "wag-pending",
+          status: "active",
+          owner_type: "team",
+          human_id: defaultStewardHumanId,
+          owner_human_sub: defaultStewardSub,
+          org_id: input.snapshot.org.id,
+          team_id: mappedTeam.id,
+          steward_human_id: defaultStewardHumanId,
+          steward_sub: defaultStewardSub,
+          allowed_caller_subjects: [],
+          scopes: [...(modeDToken.scopes ?? [])],
+          external_issuer_id: modeDToken.trustedIssuerId ?? null,
+          external_sub: resolvedExternalSub,
+        };
+      }
+    }
+  } else {
+    if (candidates.length === 0) {
+      return buildDenyResult({
+        decisionId,
+        reasonCode: "missing_agent_identity",
+        agentId: null,
+        agentStatus: null,
+        ownerType: null,
+        humanSub: explicitCallerSub,
+        stewardSub: null,
+        stewardHumanId: null,
+        propagationMode: "none",
+        policyVersion,
+      });
+    }
+
+    propagationMode = tokenId
+      ? "mode_c"
+      : modeA
+        ? "mode_a"
+        : modeB
+          ? "mode_b"
+          : "mode_c";
+
+    const distinctIds = new Set(candidates.map((c) => c.id));
+    if (distinctIds.size > 1) {
+      return buildDenyResult({
+        decisionId,
+        reasonCode: "agent_identity_mismatch",
+        agentId: null,
+        agentStatus: null,
+        ownerType: null,
+        humanSub: explicitCallerSub,
+        stewardSub: null,
+        stewardHumanId: null,
+        propagationMode,
+        policyVersion,
+      });
+    }
+
+    const resolvedAgentId = candidates[0]!.id;
+
+    // 3. Look up agent and verify active status.
+    agent =
+      input.snapshot.agents.find((entry) => entry.id === resolvedAgentId) ??
+      null;
+
+    if (!agent) {
+      return buildDenyResult({
+        decisionId,
+        reasonCode: "agent_not_found",
+        agentId: resolvedAgentId,
+        agentStatus: null,
+        ownerType: null,
+        humanSub: explicitCallerSub,
+        stewardSub: null,
+        stewardHumanId: null,
+        propagationMode,
+        policyVersion,
+      });
+    }
   }
 
-  const propagationMode: PropagationMode = tokenId
-    ? "mode_c"
-    : modeA
-      ? "mode_a"
-      : modeB
-        ? "mode_b"
-        : "mode_c";
+  const publicAgentId: string | null = isUnsyncedModeDAgent ? null : agent.id;
+  const resolvedAgent = agent;
 
-  const distinctIds = new Set(candidates.map((c) => c.id));
-  if (distinctIds.size > 1) {
-    return buildDenyResult({
-      decisionId,
-      reasonCode: "agent_identity_mismatch",
-      agentId: null,
-      agentStatus: null,
-      ownerType: null,
-      humanSub: callerSub,
-      stewardSub: null,
-      stewardHumanId: null,
-      propagationMode,
-      policyVersion,
-    });
-  }
-
-  const resolvedAgentId = candidates[0]!.id;
-
-  // 3. Look up agent and verify active status.
-  const agent =
-    input.snapshot.agents.find((entry) => entry.id === resolvedAgentId) ?? null;
-
-  if (!agent) {
-    return buildDenyResult({
-      decisionId,
-      reasonCode: "agent_not_found",
-      agentId: resolvedAgentId,
-      agentStatus: null,
-      ownerType: null,
-      humanSub: callerSub,
-      stewardSub: null,
-      stewardHumanId: null,
-      propagationMode,
-      policyVersion,
-    });
-  }
+  const callerSub =
+    explicitCallerSub ||
+    (resolvedAgent.owner_type === "human"
+      ? resolvedAgent.owner_human_sub
+      : (resolvedAgent.steward_sub?.trim() ||
+          modeDToken?.stewardSub?.trim() ||
+          ""));
 
   if (agentToken?.present && agentToken.valid) {
-    if (agentToken.ownerType && agentToken.ownerType !== agent.owner_type) {
+    if (agentToken.ownerType && agentToken.ownerType !== resolvedAgent.owner_type) {
       return buildDenyResult({
         decisionId,
         reasonCode: "invalid_agent_token",
-        agentId: agent.id,
-        agentStatus: agent.status,
-        ownerType: agent.owner_type,
+        agentId: publicAgentId,
+        agentStatus: resolvedAgent.status,
+        ownerType: resolvedAgent.owner_type,
         humanSub: callerSub,
-        stewardSub: agent.steward_sub ?? null,
-        stewardHumanId: agent.steward_human_id ?? null,
+        stewardSub: resolvedAgent.steward_sub ?? null,
+        stewardHumanId: resolvedAgent.steward_human_id ?? null,
         propagationMode,
         policyVersion,
+        externalIss: resolvedExternalIss,
+        externalSub: resolvedExternalSub,
       });
     }
     if (
       agentToken.stewardSub &&
-      agent.steward_sub &&
-      agentToken.stewardSub !== agent.steward_sub
+      resolvedAgent.steward_sub &&
+      agentToken.stewardSub !== resolvedAgent.steward_sub
     ) {
       return buildDenyResult({
         decisionId,
         reasonCode: "invalid_agent_token",
-        agentId: agent.id,
-        agentStatus: agent.status,
-        ownerType: agent.owner_type,
+        agentId: publicAgentId,
+        agentStatus: resolvedAgent.status,
+        ownerType: resolvedAgent.owner_type,
         humanSub: callerSub,
-        stewardSub: agent.steward_sub,
-        stewardHumanId: agent.steward_human_id ?? null,
+        stewardSub: resolvedAgent.steward_sub,
+        stewardHumanId: resolvedAgent.steward_human_id ?? null,
         propagationMode,
         policyVersion,
+        externalIss: resolvedExternalIss,
+        externalSub: resolvedExternalSub,
       });
     }
   }
 
-  if (agent.status === "suspended") {
+  if (resolvedAgent.status === "suspended") {
     return buildDenyResult({
       decisionId,
       reasonCode: "agent_suspended",
-      agentId: agent.id,
-      agentStatus: agent.status,
-      ownerType: agent.owner_type,
+      agentId: publicAgentId,
+      agentStatus: resolvedAgent.status,
+      ownerType: resolvedAgent.owner_type,
       humanSub: callerSub,
       stewardSub:
-        agent.owner_type === "human"
-          ? agent.owner_human_sub
-          : (agent.steward_sub ?? null),
+        resolvedAgent.owner_type === "human"
+          ? resolvedAgent.owner_human_sub
+          : (resolvedAgent.steward_sub ?? null),
       stewardHumanId:
-        agent.owner_type === "human"
-          ? agent.human_id
-          : (agent.steward_human_id ?? null),
+        resolvedAgent.owner_type === "human"
+          ? resolvedAgent.human_id
+          : (resolvedAgent.steward_human_id ?? null),
       propagationMode,
       policyVersion,
+      externalIss: resolvedExternalIss,
+      externalSub: resolvedExternalSub,
     });
   }
 
-  if (agent.status !== "active") {
+  if (resolvedAgent.status !== "active") {
     return buildDenyResult({
       decisionId,
       reasonCode: "agent_revoked",
-      agentId: agent.id,
-      agentStatus: agent.status,
-      ownerType: agent.owner_type,
+      agentId: publicAgentId,
+      agentStatus: resolvedAgent.status,
+      ownerType: resolvedAgent.owner_type,
       humanSub: callerSub,
       stewardSub:
-        agent.owner_type === "human"
-          ? agent.owner_human_sub
-          : (agent.steward_sub ?? null),
+        resolvedAgent.owner_type === "human"
+          ? resolvedAgent.owner_human_sub
+          : (resolvedAgent.steward_sub ?? null),
       stewardHumanId:
-        agent.owner_type === "human"
-          ? agent.human_id
-          : (agent.steward_human_id ?? null),
+        resolvedAgent.owner_type === "human"
+          ? resolvedAgent.human_id
+          : (resolvedAgent.steward_human_id ?? null),
       propagationMode,
       policyVersion,
+      externalIss: resolvedExternalIss,
+      externalSub: resolvedExternalSub,
     });
   }
 
@@ -1145,87 +1480,101 @@ export function evaluatePolicy(
   let stewardHumanId: string | null = null;
   let team: PdpSnapshotTeam | null = null;
 
-  if (agent.owner_type === "human") {
-    stewardSub = agent.owner_human_sub;
-    stewardHumanId = agent.human_id;
-    if (!agent.owner_human_sub || callerSub !== agent.owner_human_sub) {
+  if (resolvedAgent.owner_type === "human") {
+    stewardSub = resolvedAgent.owner_human_sub;
+    stewardHumanId = resolvedAgent.human_id;
+    if (
+      !resolvedAgent.owner_human_sub ||
+      callerSub !== resolvedAgent.owner_human_sub
+    ) {
       return buildDenyResult({
         decisionId,
         reasonCode: "owner_mismatch",
-        agentId: agent.id,
-        agentStatus: agent.status,
-        ownerType: agent.owner_type,
+        agentId: publicAgentId,
+        agentStatus: resolvedAgent.status,
+        ownerType: resolvedAgent.owner_type,
         humanSub: callerSub,
         stewardSub,
         stewardHumanId,
         propagationMode,
         policyVersion,
+        externalIss: resolvedExternalIss,
+        externalSub: resolvedExternalSub,
       });
     }
   } else {
     if (
-      agent.org_id !== input.snapshot.org.id ||
-      !agent.team_id ||
-      !agent.steward_human_id ||
-      !agent.steward_sub?.trim()
+      resolvedAgent.org_id !== input.snapshot.org.id ||
+      !resolvedAgent.team_id ||
+      !resolvedAgent.steward_human_id ||
+      !resolvedAgent.steward_sub?.trim()
     ) {
       return buildDenyResult({
         decisionId,
         reasonCode: "missing_accountable_steward",
-        agentId: agent.id,
-        agentStatus: agent.status,
-        ownerType: agent.owner_type,
+        agentId: publicAgentId,
+        agentStatus: resolvedAgent.status,
+        ownerType: resolvedAgent.owner_type,
         humanSub: callerSub,
         stewardSub: null,
-        stewardHumanId: agent.steward_human_id ?? null,
+        stewardHumanId: resolvedAgent.steward_human_id ?? null,
         propagationMode,
         policyVersion,
+        externalIss: resolvedExternalIss,
+        externalSub: resolvedExternalSub,
       });
     }
 
-    stewardSub = agent.steward_sub.trim();
-    stewardHumanId = agent.steward_human_id;
+    stewardSub = resolvedAgent.steward_sub.trim();
+    stewardHumanId = resolvedAgent.steward_human_id;
     team =
-      input.snapshot.teams.find((entry) => entry.id === agent.team_id) ?? null;
+      input.snapshot.teams.find((entry) => entry.id === resolvedAgent.team_id) ??
+      null;
 
     if (!team) {
       return buildDenyResult({
         decisionId,
         reasonCode: "owner_mismatch",
-        agentId: agent.id,
-        agentStatus: agent.status,
-        ownerType: agent.owner_type,
+        agentId: publicAgentId,
+        agentStatus: resolvedAgent.status,
+        ownerType: resolvedAgent.owner_type,
         humanSub: callerSub,
         stewardSub,
         stewardHumanId,
         propagationMode,
         policyVersion,
+        externalIss: resolvedExternalIss,
+        externalSub: resolvedExternalSub,
       });
     }
 
     const callerAuthorized =
-      agent.allowed_caller_subjects.includes(callerSub) ||
-      agent.allowed_caller_subjects.includes("*") ||
+      (isModeDActive && (!explicitCallerSub || callerSub === stewardSub)) ||
+      resolvedAgent.allowed_caller_subjects.includes(callerSub) ||
+      resolvedAgent.allowed_caller_subjects.includes("*") ||
       team.member_subs.includes(callerSub);
 
     if (!callerAuthorized) {
       return buildDenyResult({
         decisionId,
         reasonCode: "owner_mismatch",
-        agentId: agent.id,
-        agentStatus: agent.status,
-        ownerType: agent.owner_type,
+        agentId: publicAgentId,
+        agentStatus: resolvedAgent.status,
+        ownerType: resolvedAgent.owner_type,
         humanSub: callerSub,
         stewardSub,
         stewardHumanId,
         propagationMode,
         policyVersion,
+        externalIss: resolvedExternalIss,
+        externalSub: resolvedExternalSub,
       });
     }
   }
 
   // 5. Evaluate 4-layer permission intersection across all org targets + requested target.
   const callerScopeSet = normalizeScopes(input.callerScopes);
+  const hasExplicitCallerScopes = callerScopeSet.size > 0;
   const targetsBySlug = new Map<string, PdpSnapshotTarget>();
   for (const t of input.snapshot.targets) {
     targetsBySlug.set(t.slug, t);
@@ -1235,14 +1584,30 @@ export function evaluatePolicy(
     ? (targetsBySlug.get(targetSlug) ?? null)
     : null;
 
+  const finalizeResult = (res: EvaluatePolicyResult): EvaluatePolicyResult => {
+    const out: EvaluatePolicyResult = isUnsyncedModeDAgent
+      ? { ...res, agent_id: null }
+      : { ...res };
+    if (resolvedExternalIss) {
+      out.external_iss = resolvedExternalIss;
+    }
+    if (resolvedExternalSub) {
+      out.external_sub = resolvedExternalSub;
+    }
+    return out;
+  };
+
   const evaluatePolicyPass = (includeMonitor: boolean): EvaluatePolicyResult => {
     const allowedToolsByTarget: Record<string, string[]> = {};
     for (const t of input.snapshot.targets) {
       const res = evaluateTargetPermissions({
         snapshot: input.snapshot,
-        agent,
+        agent: resolvedAgent,
         team,
         callerScopeSet,
+        hasExplicitCallerScopes,
+        modeDScopes,
+        modeDAccessCeiling,
         targetSlug: t.slug,
         target: t,
         includeMonitor,
@@ -1252,9 +1617,12 @@ export function evaluatePolicy(
 
     const requestedEval = evaluateTargetPermissions({
       snapshot: input.snapshot,
-      agent,
+      agent: resolvedAgent,
       team,
       callerScopeSet,
+      hasExplicitCallerScopes,
+      modeDScopes,
+      modeDAccessCeiling,
       targetSlug,
       target: requestedTargetObj,
       includeMonitor,
@@ -1265,16 +1633,18 @@ export function evaluatePolicy(
     }
 
     // Enforce signed agent token requirement if any active policy rule sets it.
-    if (
-      requestedEval.requireSignedAgentToken &&
-      !(agentToken?.present === true && agentToken.valid === true)
-    ) {
+    // Mode D verified ES256 tokens (`ar-gw-access+jwt` / `oauth-wag+jwt`) satisfy
+    // cryptographic agent authentication alongside Mode C `X-Agent-Token`.
+    const hasCryptographicAgentAuth =
+      (agentToken?.present === true && agentToken.valid === true) ||
+      isModeDActive;
+    if (requestedEval.requireSignedAgentToken && !hasCryptographicAgentAuth) {
       return buildDenyResult({
         decisionId,
         reasonCode: "signed_agent_token_required",
-        agentId: agent.id,
-        agentStatus: agent.status,
-        ownerType: agent.owner_type,
+        agentId: publicAgentId,
+        agentStatus: resolvedAgent.status,
+        ownerType: resolvedAgent.owner_type,
         humanSub: callerSub,
         stewardSub,
         stewardHumanId,
@@ -1293,9 +1663,9 @@ export function evaluatePolicy(
       return buildDenyResult({
         decisionId,
         reasonCode: "target_not_found",
-        agentId: agent.id,
-        agentStatus: agent.status,
-        ownerType: agent.owner_type,
+        agentId: publicAgentId,
+        agentStatus: resolvedAgent.status,
+        ownerType: resolvedAgent.owner_type,
         humanSub: callerSub,
         stewardSub,
         stewardHumanId,
@@ -1314,9 +1684,9 @@ export function evaluatePolicy(
       return buildDenyResult({
         decisionId,
         reasonCode: "insufficient_access",
-        agentId: agent.id,
-        agentStatus: agent.status,
-        ownerType: agent.owner_type,
+        agentId: publicAgentId,
+        agentStatus: resolvedAgent.status,
+        ownerType: resolvedAgent.owner_type,
         humanSub: callerSub,
         stewardSub,
         stewardHumanId,
@@ -1336,7 +1706,7 @@ export function evaluatePolicy(
     let stepupApproved = isStepupApproved({
       stepupToken: input.stepupToken,
       callerSub,
-      agentId: agent.id,
+      agentId: resolvedAgent.id,
       targetSlug,
       requestedTool,
       argsHash: input.argsHash,
@@ -1349,9 +1719,9 @@ export function evaluatePolicy(
         return buildDenyResult({
           decisionId,
           reasonCode: "tool_not_allowed",
-          agentId: agent.id,
-          agentStatus: agent.status,
-          ownerType: agent.owner_type,
+          agentId: publicAgentId,
+          agentStatus: resolvedAgent.status,
+          ownerType: resolvedAgent.owner_type,
           humanSub: callerSub,
           stewardSub,
           stewardHumanId,
@@ -1382,9 +1752,9 @@ export function evaluatePolicy(
           return buildDenyResult({
             decisionId,
             reasonCode: "sql_argument_missing",
-            agentId: agent.id,
-            agentStatus: agent.status,
-            ownerType: agent.owner_type,
+            agentId: publicAgentId,
+            agentStatus: resolvedAgent.status,
+            ownerType: resolvedAgent.owner_type,
             humanSub: callerSub,
             stewardSub,
             stewardHumanId,
@@ -1423,9 +1793,9 @@ export function evaluatePolicy(
           buildDenyResult({
             decisionId,
             reasonCode,
-            agentId: agent.id,
-            agentStatus: agent.status,
-            ownerType: agent.owner_type,
+            agentId: publicAgentId,
+            agentStatus: resolvedAgent.status,
+            ownerType: resolvedAgent.owner_type,
             humanSub: callerSub,
             stewardSub,
             stewardHumanId,
@@ -1550,9 +1920,9 @@ export function evaluatePolicy(
             buildDenyResult({
               decisionId,
               reasonCode,
-              agentId: agent.id,
-              agentStatus: agent.status,
-              ownerType: agent.owner_type,
+              agentId: publicAgentId,
+              agentStatus: resolvedAgent.status,
+              ownerType: resolvedAgent.owner_type,
               humanSub: callerSub,
               stewardSub,
               stewardHumanId,
@@ -1596,9 +1966,9 @@ export function evaluatePolicy(
         return buildDenyResult({
           decisionId,
           reasonCode: argOutcome.reason_code,
-          agentId: agent.id,
-          agentStatus: agent.status,
-          ownerType: agent.owner_type,
+          agentId: publicAgentId,
+          agentStatus: resolvedAgent.status,
+          ownerType: resolvedAgent.owner_type,
           humanSub: callerSub,
           stewardSub,
           stewardHumanId,
@@ -1625,7 +1995,7 @@ export function evaluatePolicy(
         stepupApproved = isStepupApproved({
           stepupToken: input.stepupToken,
           callerSub,
-          agentId: agent.id,
+          agentId: resolvedAgent.id,
           targetSlug,
           requestedTool,
           argsHash: input.argsHash,
@@ -1647,9 +2017,9 @@ export function evaluatePolicy(
           return buildDenyResult({
             decisionId,
             reasonCode: "stepup_required",
-            agentId: agent.id,
-            agentStatus: agent.status,
-            ownerType: agent.owner_type,
+            agentId: publicAgentId,
+            agentStatus: resolvedAgent.status,
+            ownerType: resolvedAgent.owner_type,
             humanSub: callerSub,
             stewardSub,
             stewardHumanId,
@@ -1681,9 +2051,9 @@ export function evaluatePolicy(
       status_code: 200,
       reason_code: "allowed",
       decision_id: decisionId,
-      agent_id: agent.id,
-      agent_status: agent.status,
-      owner_type: agent.owner_type,
+      agent_id: publicAgentId,
+      agent_status: resolvedAgent.status,
+      owner_type: resolvedAgent.owner_type,
       human_sub: callerSub,
       steward_sub: stewardSub,
       steward_human_id: stewardHumanId,
@@ -1707,22 +2077,22 @@ export function evaluatePolicy(
 
   const hasMonitor = hasAnyMonitorPolicy({
     snapshot: input.snapshot,
-    agent,
+    agent: resolvedAgent,
     team,
     targetSlug,
     targetId: requestedTargetObj?.id ?? null,
   });
 
   if (!hasMonitor) {
-    return evaluatePolicyPass(true);
+    return finalizeResult(evaluatePolicyPass(true));
   }
 
-  const enforceResult = evaluatePolicyPass(false);
+  const enforceResult = finalizeResult(evaluatePolicyPass(false));
   if (enforceResult.decision === "deny") {
     return enforceResult;
   }
 
-  const fullResult = evaluatePolicyPass(true);
+  const fullResult = finalizeResult(evaluatePolicyPass(true));
   if (fullResult.decision === "allow") {
     return fullResult;
   }
@@ -1747,7 +2117,7 @@ export function evaluatePolicy(
   if (fullResult.stepup_context !== undefined) {
     shadowAllow.stepup_context = fullResult.stepup_context;
   }
-  return shadowAllow;
+  return finalizeResult(shadowAllow);
 }
 
 /** Projects an evaluation result into the `extAuthz` metadata JSON contract. */
@@ -1788,6 +2158,12 @@ export function toExtAuthzMetadata(
   if (result.shadow_reason_code !== undefined) {
     metadata.shadow_reason_code = result.shadow_reason_code;
   }
+  if (result.external_iss !== undefined) {
+    metadata.external_iss = result.external_iss;
+  }
+  if (result.external_sub !== undefined) {
+    metadata.external_sub = result.external_sub;
+  }
   return metadata;
 }
 
@@ -1818,6 +2194,12 @@ export function buildExtAuthzHeaders(
   if (result.steward_sub) {
     headers["x-ar-steward-sub"] = result.steward_sub;
   }
+  if (result.external_iss) {
+    headers["x-ar-external-iss"] = result.external_iss;
+  }
+  if (result.external_sub) {
+    headers["x-ar-external-sub"] = result.external_sub;
+  }
   if (result.monitor_would_deny) {
     headers["x-ar-monitor-would-deny"] = "true";
     if (result.shadow_reason_code) {
@@ -1845,16 +2227,33 @@ export async function evaluateExtAuthzSignals(params: {
   const modeAAgentId = parsedModeA?.agentId ?? null;
   const targetSlug = signals.targetSlug || parsedModeA?.targetSlug || "";
   const requestedTool = signals.requestedTool?.trim() || null;
+  const hasOtherAgentSignal = Boolean(
+    modeAAgentId ||
+      signals.modeBCandidates.length > 0 ||
+      signals.headerAgentId ||
+      signals.rawAgentToken?.trim(),
+  );
 
-  const [agentToken, stepupToken, computedArgsHash] = await Promise.all([
-    jwksVerifier.verifyAgentTokenSignal(signals.rawAgentToken),
-    jwksVerifier.verifyStepupTokenSignal(signals.rawStepupToken),
-    signals.argsHash
-      ? Promise.resolve(signals.argsHash)
-      : signals.requestedToolArguments
-        ? computeToolArgsHash(signals.requestedToolArguments)
+  const [agentToken, stepupToken, modeDToken, computedArgsHash] =
+    await Promise.all([
+      jwksVerifier.verifyAgentTokenSignal(signals.rawAgentToken),
+      jwksVerifier.verifyStepupTokenSignal(signals.rawStepupToken),
+      jwksVerifier.verifyModeDTokenSignal && signals.rawAuthorizationToken
+        ? jwksVerifier.verifyModeDTokenSignal({
+            rawToken: signals.rawAuthorizationToken,
+            snapshot,
+            hasOtherAgentSignal,
+            hasHumanSub: Boolean(signals.callerSub.trim()),
+            explicitAuthorizationToken: signals.explicitAuthorizationToken,
+            gatewayResourceUri: signals.gatewayResourceUri ?? null,
+          })
         : Promise.resolve(null),
-  ]);
+      signals.argsHash
+        ? Promise.resolve(signals.argsHash)
+        : signals.requestedToolArguments
+          ? computeToolArgsHash(signals.requestedToolArguments)
+          : Promise.resolve(null),
+    ]);
 
   let result: EvaluatePolicyResult;
   if (signals.modeBCandidates.length > 1) {
@@ -1883,6 +2282,7 @@ export async function evaluateExtAuthzSignals(params: {
       modeBAgentId: signals.modeBCandidates[0] ?? null,
       headerAgentId: signals.headerAgentId,
       agentToken,
+      modeDToken,
       stepupToken,
     });
   }

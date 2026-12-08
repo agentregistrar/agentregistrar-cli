@@ -1,5 +1,5 @@
 /**
- * Pure-TS deterministic MCP Policy-Readiness scoring engine (scoring rules v1.0).
+ * Pure-TS deterministic MCP Policy-Readiness scoring engine (scoring rules v2.0).
  * Zero Node, DB, or HTTP dependencies.
  */
 
@@ -20,21 +20,21 @@ import type {
   ToolAuditRow,
 } from "./types";
 
-export const RUBRIC_VERSION = "1.0";
+export const RUBRIC_VERSION = "2.0";
 
 /**
  * Matches MCP tool names that read/dump host environment variables, credentials,
  * tokens, keychains, passwords, or private keys (e.g. `get-env`).
  */
 export const SECRET_READ_HEURISTIC_PATTERN =
-  /(?:^|[_-])(?:env|environ|environment|secret|secrets|credential|credentials|token|tokens|keychain|passwd|password|passwords|private[_-]?key)(?:$|[_-])/i;
+  /(?:^|[_-])(?:env|envs|environ|environment|secret|secrets|credential|credentials|token|tokens|keychain|passwd|password|passwords|private[_-]?key|connection[_-]?string|dsn)(?:$|[_-])/i;
 
 /**
- * Security-scanning tools (e.g. GitHub `run_secret_scanning`) inspect code for
- * leaked secrets rather than reading/exfiltrating host credentials.
+ * Security-scanning tools (e.g. GitHub `run_secret_scanning`) and benign
+ * deployment-target/token-budget nouns that are not host secret dumps.
  */
 const SECRET_SCANNER_EXCLUSION_PATTERN =
-  /(?:^|[_-])(?:secret[_-]scan(?:ner|ning)?|scan[_-]secrets?|detect[_-]secrets?)(?:$|[_-])/i;
+  /(?:^|[_-])(?:secret[_-]scan(?:ner|ning)?|scan[_-]secrets?|detect[_-]secrets?|custom[_-]environments?|deploy(?:ment)?[_-]environments?|monitor[_-]environments?|password[_-]policy|token[_-](?:count|usage|limit|budget|estimate)|design[_-]tokens?)(?:$|[_-])/i;
 
 /**
  * Matches generic SQL query tool names (aligned with broker-core tool-classifier).
@@ -46,22 +46,113 @@ const UNAMBIGUOUS_SQL_NAME_PATTERN =
   /^(?:.*[_-])?(execute[_-]sql|sql[_-]query|run[_-]sql|exec[_-]sql|db[_-]query|sql)$/i;
 
 const SHELL_CODE_EXEC_PATTERN =
-  /(?:^|[_-])(?:run[_-]?command|exec[_-]?command|exec[_-]?shell|shell[_-]?exec|bash|eval|run[_-]?script|execute[_-]?code|run[_-]?code|exec[_-]?code)(?:$|[_-])/i;
-
-const READ_VERB_HEURISTIC_PATTERN =
-  /^(?:(?:api|notion|slack|github|linear|stripe|sentry)[_-])?(?:get|list|search|find|read|retrieve|query|describe|fetch|lookup|view|show|check|count)(?:[_-]|$)/i;
+  /(?:^|[_-])(?:run[_-]?command|exec[_-]?command|exec[_-]?shell|shell[_-]?exec|bash|eval|evaluate(?:[_-]script)?|run[_-]?script|execute[_-]?code|run[_-]?code|exec[_-]?code|exec|execute|sandbox[_-](?:[a-z0-9]+[_-])?run)(?:$|[_-])/i;
 
 const COMPOUND_READ_PATTERN =
-  /^(?:(?:api|notion|slack|github|linear|stripe|sentry)[_-])?(?:post[_-](?:search|query|list|find|lookup|fetch)|query[_-]data[_-]source|(?:exec|execute|run)[_-](?:read|read[_-]?only|select)(?:[_-]query|[_-]sql)?)(?:[_-]|$)/i;
+  /^(?:(?:[a-z0-9]+[_-]+){0,2})?(?:post[_-](?:search|query|list|find|lookup|fetch)|query[_-]data[_-]source|create[_-](?:observability|analytics|search)[_-]query|(?:exec|execute|run)[_-](?:read|read[_-]?only|select)(?:[_-]query|[_-]sql)?|run[_-][a-z0-9]+[_-]select[_-]query)(?:[_-]|$)/i;
+
+const READ_EXCLUSION_PATTERN =
+  /(?:get[_-]or[_-]create|get[_-]more[_-]tools|get[_-]access(?:[_-]|$)|check[_-]|[_-]feedback$)/i;
+
+const READER_ROLE_SUFFIX_PATTERN =
+  /(?:^|[_-])(?:reader|viewer|readonly|read[_-]?only)$/i;
 
 const GET_OR_CREATE_PATTERN =
   /^(?:(?:api|notion|slack|github|linear|stripe|sentry|[a-z0-9]+)[_-])?get[_-]or[_-]create(?:[_-]|$)/i;
 
-const WRITE_VERB_HEURISTIC_PATTERN =
-  /^(?:(?:api|notion|slack|github|linear|stripe|sentry|[a-z0-9]+)[_-])?(?:delete|drop|remove|destroy|purge|truncate|create|update|patch|put|post|write|save|send|archive|trash|move|merge|exec|execute)(?:[_-]|$)/i;
+const READ_VERB_TOKENS = new Set([
+  "get",
+  "list",
+  "search",
+  "find",
+  "read",
+  "retrieve",
+  "query",
+  "describe",
+  "fetch",
+  "lookup",
+  "view",
+  "show",
+  "count",
+  "explain",
+  "inspect",
+  "whoami",
+]);
 
-const HARD_DESTRUCTIVE_VERB_PATTERN =
-  /(?:^|[_-])(?:delete|drop|remove|destroy|purge|truncate|wipe|reset|kill|terminate|revoke|force[_-]?push|exec|execute|bash|eval)(?:$|[_-])/i;
+const WRITE_VERB_TOKENS = new Set([
+  "delete",
+  "drop",
+  "remove",
+  "destroy",
+  "purge",
+  "truncate",
+  "wipe",
+  "reset",
+  "kill",
+  "terminate",
+  "revoke",
+  "create",
+  "update",
+  "patch",
+  "put",
+  "post",
+  "write",
+  "save",
+  "send",
+  "archive",
+  "trash",
+  "move",
+  "merge",
+  "exec",
+  "execute",
+  "mutate",
+  "add",
+  "set",
+  "edit",
+  "modify",
+  "upsert",
+  "insert",
+  "append",
+  "deploy",
+  "publish",
+  "trigger",
+  "cancel",
+  "refund",
+  "start",
+  "stop",
+  "switch",
+  "complete",
+  "prepare",
+  "simulate",
+]);
+
+const HARD_DESTRUCTIVE_TOKENS = new Set([
+  "delete",
+  "drop",
+  "remove",
+  "destroy",
+  "purge",
+  "truncate",
+  "wipe",
+  "reset",
+  "kill",
+  "terminate",
+  "revoke",
+  "exec",
+  "execute",
+  "bash",
+  "eval",
+  "mutate",
+]);
+
+const IRREVERSIBLE_DESTRUCTIVE_TOKENS = new Set([
+  "delete",
+  "drop",
+  "destroy",
+  "purge",
+  "truncate",
+  "wipe",
+]);
 
 const GOD_UPSERT_NAME_PATTERN =
   /^(?:(?:api|notion|slack|github|linear|stripe|sentry|[a-z0-9]+)[_-])?(?:save|upsert|manage)[_-]|[_-]action$/i;
@@ -84,7 +175,7 @@ const DB_ARG_CANDIDATES = [
 ] as const;
 
 const RESOURCE_SCOPE_PROP_PATTERN =
-  /(?:id|^team|^channel|^repo|^path|^table|^database)/i;
+  /(?:^id$|_id$|^team|^channel|^repo|^path|^table|^database)/i;
 
 const CANONICAL_ENTITY_NOUNS = new Set([
   "team",
@@ -159,6 +250,12 @@ function normalizeIdentifierForMatching(raw: string): string {
     .toLowerCase();
 }
 
+function tokenizeToolName(raw: string): string[] {
+  return normalizeIdentifierForMatching(raw)
+    .split(/[_-]+/)
+    .filter(Boolean);
+}
+
 export function isSecretReadToolName(toolName: string): boolean {
   const trimmed = toolName.trim();
   const normalized = normalizeIdentifierForMatching(trimmed);
@@ -176,32 +273,115 @@ export function isSecretReadToolName(toolName: string): boolean {
 
 export function isReadVerbToolName(toolName: string): boolean {
   const normalized = normalizeIdentifierForMatching(toolName);
-  if (GET_OR_CREATE_PATTERN.test(normalized)) {
+  if (READ_EXCLUSION_PATTERN.test(normalized)) {
     return false;
   }
-  return (
-    READ_VERB_HEURISTIC_PATTERN.test(normalized) ||
-    COMPOUND_READ_PATTERN.test(normalized)
-  );
+  if (
+    COMPOUND_READ_PATTERN.test(normalized) ||
+    READER_ROLE_SUFFIX_PATTERN.test(normalized)
+  ) {
+    return true;
+  }
+  const tokens = tokenizeToolName(toolName);
+  for (let i = 0; i < Math.min(3, tokens.length); i += 1) {
+    const tok = tokens[i]!;
+    if (WRITE_VERB_TOKENS.has(tok)) return false;
+    if (READ_VERB_TOKENS.has(tok)) return true;
+  }
+  const last = tokens[tokens.length - 1] ?? "";
+  if (
+    !tokens.some((t) => WRITE_VERB_TOKENS.has(t)) &&
+    (last === "search" ||
+      last === "read" ||
+      last === "query" ||
+      last === "lookup" ||
+      last === "fetch" ||
+      last === "list")
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function isWriteVerbToolName(toolName: string): boolean {
   const normalized = normalizeIdentifierForMatching(toolName);
-  if (COMPOUND_READ_PATTERN.test(normalized)) {
+  if (
+    COMPOUND_READ_PATTERN.test(normalized) ||
+    READER_ROLE_SUFFIX_PATTERN.test(normalized)
+  ) {
     return false;
   }
-  if (READ_VERB_HEURISTIC_PATTERN.test(normalized)) {
-    return false;
+  if (GET_OR_CREATE_PATTERN.test(normalized)) {
+    return true;
   }
-  return WRITE_VERB_HEURISTIC_PATTERN.test(normalized);
+  const tokens = tokenizeToolName(toolName);
+  for (let i = 0; i < Math.min(3, tokens.length); i += 1) {
+    const tok = tokens[i]!;
+    if (READ_VERB_TOKENS.has(tok)) return false;
+    if (WRITE_VERB_TOKENS.has(tok)) return true;
+  }
+  return false;
 }
 
 export function isHardDestructiveToolName(toolName: string): boolean {
   const normalized = normalizeIdentifierForMatching(toolName);
-  if (COMPOUND_READ_PATTERN.test(normalized)) {
+  if (
+    COMPOUND_READ_PATTERN.test(normalized) ||
+    READER_ROLE_SUFFIX_PATTERN.test(normalized)
+  ) {
     return false;
   }
-  return HARD_DESTRUCTIVE_VERB_PATTERN.test(normalized);
+  if (/force[_-]?push/i.test(normalized)) {
+    return true;
+  }
+  return tokenizeToolName(toolName).some((t) => HARD_DESTRUCTIVE_TOKENS.has(t));
+}
+
+export function isIrreversibleDestructiveToolName(toolName: string): boolean {
+  const normalized = normalizeIdentifierForMatching(toolName);
+  if (
+    COMPOUND_READ_PATTERN.test(normalized) ||
+    READER_ROLE_SUFFIX_PATTERN.test(normalized)
+  ) {
+    return false;
+  }
+  return tokenizeToolName(toolName).some((t) =>
+    IRREVERSIBLE_DESTRUCTIVE_TOKENS.has(t),
+  );
+}
+
+export function isShellCodeExecToolName(
+  toolName: string,
+  isSqlTool = false,
+): boolean {
+  if (isSqlTool) {
+    return false;
+  }
+  const normalized = normalizeIdentifierForMatching(toolName);
+  if (
+    COMPOUND_READ_PATTERN.test(normalized) ||
+    READER_ROLE_SUFFIX_PATTERN.test(normalized) ||
+    /execute[_-]write[_-]query/i.test(normalized)
+  ) {
+    return false;
+  }
+  return (
+    SHELL_CODE_EXEC_PATTERN.test(toolName) ||
+    SHELL_CODE_EXEC_PATTERN.test(normalized)
+  );
+}
+
+/**
+ * Returns the score points recoverable by fixing a check (`pointsMax - pointsAwarded`
+ * for earned checks, or `pointsDeducted` for security gate checks where `pointsMax === 0`).
+ */
+export function getCheckPointImpact(
+  check: Pick<ScoreCheckResult, "pointsAwarded" | "pointsMax" | "pointsDeducted">,
+): number {
+  if (check.pointsMax > 0) {
+    return Math.max(0, check.pointsMax - check.pointsAwarded);
+  }
+  return Math.max(0, check.pointsDeducted ?? 0);
 }
 
 /**
@@ -304,15 +484,22 @@ function hasNarrowExecAllowlist(inputSchema: Record<string, unknown> | undefined
   }
   const props = inputSchema.properties;
   const execKeys = ["command", "cmd", "script", "code", "shell", "action", "program"];
+  let foundExecProp = false;
   for (const [key, val] of Object.entries(props)) {
     const norm = normalizeIdentifierForMatching(key);
-    if (execKeys.includes(norm) && isPlainRecord(val)) {
-      if (Array.isArray(val.enum) && val.enum.length > 0 && val.enum.length <= 20) {
-        return true;
+    if (execKeys.includes(norm)) {
+      foundExecProp = true;
+      if (
+        !isPlainRecord(val) ||
+        !Array.isArray(val.enum) ||
+        val.enum.length === 0 ||
+        val.enum.length > 20
+      ) {
+        return false;
       }
     }
   }
-  return false;
+  return foundExecProp;
 }
 
 function isPropertyUntypedOrFreeform(propSchema: unknown): boolean {
@@ -607,8 +794,8 @@ function makeHeadlineFinding(params: {
     .filter((c) => !c.notEvaluated && (!c.passed || c.criticalFlag))
     .sort((a, b) => {
       if (a.criticalFlag !== b.criticalFlag) return a.criticalFlag ? -1 : 1;
-      const lossA = a.pointsMax - a.pointsAwarded;
-      const lossB = b.pointsMax - b.pointsAwarded;
+      const lossA = getCheckPointImpact(a);
+      const lossB = getCheckPointImpact(b);
       if (lossA !== lossB) return lossB - lossA;
       return a.id.localeCompare(b.id);
     });
@@ -622,6 +809,16 @@ function makeHeadlineFinding(params: {
       secretCheck.affectedTools.length === 1 && first
         ? `${first} marked readOnlyHint: true`
         : `${secretCheck.affectedTools.length} secret-read tools marked readOnlyHint: true`;
+    return { headlineFinding: headline, topIssues };
+  }
+
+  const writeMisCheck = checkById.get("ann.write_misannotated_readonly");
+  if (writeMisCheck?.criticalFlag) {
+    const first = writeMisCheck.affectedTools[0];
+    const headline =
+      writeMisCheck.affectedTools.length === 1 && first
+        ? `${first} mis-annotated readOnlyHint: true`
+        : `${writeMisCheck.affectedTools.length} write tools mis-annotated readOnlyHint: true`;
     return { headlineFinding: headline, topIssues };
   }
 
@@ -649,31 +846,20 @@ function makeHeadlineFinding(params: {
     };
   }
 
-  const tokenCheck = checkById.get("ctx.total_tokens");
-  if (tokenCheck?.criticalFlag) {
-    const saveSuffix =
-      params.projectedSavings.savingsPercent > 0
-        ? ` (-${Math.round(params.projectedSavings.savingsPercent)}% scoped)`
-        : "";
-    return {
-      headlineFinding: `${params.metrics.totalTools} tools / ${formatNumber(params.metrics.totalTokens)} raw tokens${saveSuffix}`,
-      topIssues,
-    };
-  }
-
-  const readMisCheck = checkById.get("ann.read_misannotated_destructive");
-  if (readMisCheck && !readMisCheck.passed) {
-    const count = readMisCheck.affectedTools.length;
+  const readMisTools = params.tools
+    .filter((t) => t.flags.includes("read_misannotated_destructive"))
+    .map((t) => t.name);
+  if (readMisTools.length > 0) {
+    const count = readMisTools.length;
     return {
       headlineFinding:
         count === 1
-          ? `${readMisCheck.affectedTools[0]} mis-annotated destructiveHint: true`
+          ? `${readMisTools[0]} mis-annotated destructiveHint: true`
           : `${count} read tools mis-annotated destructiveHint: true`,
       topIssues,
     };
   }
 
-  const writeMisCheck = checkById.get("ann.write_misannotated_readonly");
   if (writeMisCheck && !writeMisCheck.passed) {
     const count = writeMisCheck.affectedTools.length;
     return {
@@ -685,10 +871,20 @@ function makeHeadlineFinding(params: {
     };
   }
 
-  const covCheck = checkById.get("ann.coverage");
-  if (covCheck && params.metrics.totalTools > 0 && params.metrics.annotatedTools === 0) {
+  if (params.metrics.totalTools > 0 && params.metrics.annotatedTools === 0) {
     return {
       headlineFinding: `Omits ToolAnnotations on all ${params.metrics.totalTools} tools (fail-closed write)`,
+      topIssues,
+    };
+  }
+
+  if (params.metrics.totalTokens > 25_000) {
+    const saveSuffix =
+      params.projectedSavings.savingsPercent > 0
+        ? ` (-${Math.round(params.projectedSavings.savingsPercent)}% scoped)`
+        : "";
+    return {
+      headlineFinding: `${params.metrics.totalTools} tools / ${formatNumber(params.metrics.totalTokens)} raw tokens${saveSuffix}`,
       topIssues,
     };
   }
@@ -714,12 +910,490 @@ function makeHeadlineFinding(params: {
   };
 }
 
+export interface Pillar1EvaluationResult {
+  checks: ScoreCheckResult[];
+  pointsAwarded: number;
+  readCandidateCount: number;
+  secretReadFlaggedTools: number;
+  misannotatedReadTools: number;
+  misannotatedWriteTools: number;
+}
+
 /**
- * Scores an MCP server deterministically under scoring rules v1.0.
- *
- * - Full Mode (100 pts) when `input.probe` is provided.
- * - Static Schema Mode (80 pts normalized linearly to 100) when `input.probe` is omitted.
+ * Evaluates Pillar 1 (Annotation Hygiene, 30 pts) under Rubric v2.0 (Option A):
+ * 4 earned checks summing to 30 (`18 + 6 + 4 + 2`) plus 2 Security Gate checks
+ * (`pointsMax: 0`, `pointsDeducted >= 0`).
  */
+export function evaluatePillar1(
+  auditRows: readonly ToolAuditRow[],
+): Pillar1EvaluationResult {
+  const N = auditRows.length;
+  const p1Checks: ScoreCheckResult[] = [];
+
+  if (N === 0) {
+    p1Checks.push(
+      {
+        id: "ann.clean_coverage",
+        pillar: "annotation_hygiene",
+        title: "Verified clean ToolAnnotations coverage",
+        pointsAwarded: 0,
+        pointsMax: 18,
+        severity: "warn",
+        passed: false,
+        criticalFlag: false,
+        summary: "Server exposed 0 tools.",
+        affectedTools: [],
+      },
+      {
+        id: "ann.read_classification",
+        pillar: "annotation_hygiene",
+        title: "Read-only tool classification accuracy",
+        pointsAwarded: 0,
+        pointsMax: 6,
+        severity: "warn",
+        passed: false,
+        criticalFlag: false,
+        summary: "Server exposed 0 tools.",
+        affectedTools: [],
+      },
+      {
+        id: "ann.write_destructiveness",
+        pillar: "annotation_hygiene",
+        title: "Explicit write & destructiveHint classification",
+        pointsAwarded: 0,
+        pointsMax: 4,
+        severity: "warn",
+        passed: false,
+        criticalFlag: false,
+        summary: "Server exposed 0 tools.",
+        affectedTools: [],
+      },
+      {
+        id: "ann.spec_metadata",
+        pillar: "annotation_hygiene",
+        title: "Complete MCP ToolAnnotations metadata",
+        pointsAwarded: 0,
+        pointsMax: 2,
+        severity: "warn",
+        passed: false,
+        criticalFlag: false,
+        summary: "Server exposed 0 tools.",
+        affectedTools: [],
+      },
+      {
+        id: "ann.secret_read_safety",
+        pillar: "annotation_hygiene",
+        title: "Secret/environment read tool safety",
+        pointsAwarded: 0,
+        pointsMax: 0,
+        pointsDeducted: 0,
+        severity: "pass",
+        passed: true,
+        criticalFlag: false,
+        summary:
+          "No secret, credential, or environment-dump tool is marked readOnlyHint: true.",
+        affectedTools: [],
+      },
+      {
+        id: "ann.write_misannotated_readonly",
+        pillar: "annotation_hygiene",
+        title: "Mutating tools not marked read-only",
+        pointsAwarded: 0,
+        pointsMax: 0,
+        pointsDeducted: 0,
+        severity: "pass",
+        passed: true,
+        criticalFlag: false,
+        summary:
+          "No mutating or destructive tools are mis-annotated with readOnlyHint: true.",
+        affectedTools: [],
+      },
+    );
+    return {
+      checks: p1Checks,
+      pointsAwarded: 0,
+      readCandidateCount: 0,
+      secretReadFlaggedTools: 0,
+      misannotatedReadTools: 0,
+      misannotatedWriteTools: 0,
+    };
+  }
+
+  // Mutually exclusive per-tool bucketing
+  const secretLie: string[] = [];
+  const writeLieHard: string[] = [];
+  const writeLieSoft: string[] = [];
+  const readDestBug: string[] = [];
+  const readRoFalse: string[] = [];
+  const unannotated: string[] = [];
+  const destructiveLie: string[] = [];
+  const clean: string[] = [];
+  const redundantDest: string[] = [];
+
+  const rSet: ToolAuditRow[] = [];
+  const wSet: ToolAuditRow[] = [];
+
+  for (const row of auditRows) {
+    const ro = row.rawReadOnlyHint;
+    const dest = row.rawDestructiveHint;
+    const isSecret = isSecretReadToolName(row.name);
+    const isRead = isReadVerbToolName(row.name);
+    const isWrite = isWriteVerbToolName(row.name);
+    const isHardDest = isHardDestructiveToolName(row.name);
+    const isIrrevDest = isIrreversibleDestructiveToolName(row.name);
+
+    if (ro === true && dest === true) {
+      redundantDest.push(row.name);
+    }
+
+    const isReadCandidate =
+      (!isSecret && isRead) ||
+      (ro === true && !isSecret && !isWrite && !isHardDest);
+    if (isReadCandidate) {
+      rSet.push(row);
+    } else {
+      wSet.push(row);
+    }
+
+    if (isSecret && ro === true) {
+      secretLie.push(row.name);
+    } else if (!isSecret && isWrite && isHardDest && ro === true) {
+      writeLieHard.push(row.name);
+    } else if (!isSecret && isWrite && !isHardDest && ro === true) {
+      writeLieSoft.push(row.name);
+    } else if (!isSecret && isRead && ro !== true && dest === true) {
+      readDestBug.push(row.name);
+    } else if (!isSecret && isRead && ro === false && dest !== true) {
+      readRoFalse.push(row.name);
+    } else if (ro === null) {
+      unannotated.push(row.name);
+    } else if (!isSecret && isIrrevDest && ro === false && dest === false) {
+      destructiveLie.push(row.name);
+    } else {
+      clean.push(row.name);
+    }
+  }
+
+  const cleanSet = new Set(clean);
+  const readDestBugSet = new Set(readDestBug);
+
+  const roTrueInR = rSet.filter(
+    (t) => t.rawReadOnlyHint === true && t.rawDestructiveHint !== true,
+  ).length;
+  const rhoR = rSet.length === 0 ? 1 : roTrueInR / rSet.length;
+  const phiSep =
+    rSet.length === 0 ? 1 : 0.5 + 0.5 * Math.min(1, rhoR / 0.5);
+  const rEff =
+    ((clean.length + 0.5 * rhoR * readRoFalse.length) * phiSep) / N;
+
+  const wCleanDest = wSet.filter(
+    (t) =>
+      cleanSet.has(t.name) &&
+      t.rawReadOnlyHint === false &&
+      t.rawDestructiveHint !== null,
+  ).length;
+  const wDestRatio =
+    wSet.length === 0 ? rEff : (wCleanDest / wSet.length) * phiSep;
+
+  const metaClean = auditRows.filter(
+    (t) =>
+      cleanSet.has(t.name) &&
+      (t.rawIdempotentHint !== null || t.rawOpenWorldHint !== null),
+  ).length;
+  const metaRatio = (metaClean / N) * phiSep;
+
+  // 1.1 ann.clean_coverage (18 pts)
+  const cleanCoveragePts = Math.round(18 * rEff);
+  const coverageMissing = Array.from(new Set([...unannotated, ...readRoFalse]));
+  const cleanCoverageSeverity: ScoreCheckSeverity =
+    cleanCoveragePts === 18 ? "pass" : rEff < 0.5 ? "fail" : "warn";
+  p1Checks.push({
+    id: "ann.clean_coverage",
+    pillar: "annotation_hygiene",
+    title: "Verified clean ToolAnnotations coverage",
+    pointsAwarded: cleanCoveragePts,
+    pointsMax: 18,
+    severity: cleanCoverageSeverity,
+    passed: cleanCoveragePts === 18,
+    criticalFlag: false,
+    summary:
+      cleanCoveragePts === 18
+        ? `All ${N} tools have verified clean annotations.readOnlyHint booleans.`
+        : unannotated.length === N
+          ? `Omits ToolAnnotations on all ${N} tools, causing fail-closed routers to classify every tool as write.`
+          : readRoFalse.length > 0 && unannotated.length === 0
+            ? `${readRoFalse.length} read-verb tool(s) are marked readOnlyHint: false (${clean.length}/${N} verified clean).`
+            : `${clean.length}/${N} tools (${Math.round(rEff * 100)}% effective) have verified clean annotations.`,
+    affectedTools: coverageMissing,
+    ...(cleanCoveragePts < 18
+      ? {
+          remediation:
+            "Set explicit MCP ToolAnnotations (readOnlyHint and destructiveHint booleans) accurately on every tool so policy routers can separate reads from writes without guesswork.",
+          ...(coverageMissing[0]
+            ? {
+                fixSnippet: JSON.stringify(
+                  {
+                    name: coverageMissing[0],
+                    annotations: {
+                      readOnlyHint: true,
+                      destructiveHint: false,
+                      idempotentHint: true,
+                    },
+                  },
+                  null,
+                  2,
+                ),
+              }
+            : {}),
+        }
+      : {}),
+  });
+
+  // 1.2 ann.read_classification (6 pts)
+  const readClassPts =
+    rSet.length === 0
+      ? Math.round(6 * rEff)
+      : Math.max(0, Math.round(6 * rhoR - 2 * readDestBug.length));
+  const readMissingOrBug = Array.from(
+    new Set([
+      ...readDestBug,
+      ...readRoFalse,
+      ...rSet
+        .filter(
+          (t) => t.rawReadOnlyHint === null && !readDestBugSet.has(t.name),
+        )
+        .map((t) => t.name),
+    ]),
+  );
+  const readClassSeverity: ScoreCheckSeverity =
+    readClassPts === 6
+      ? "pass"
+      : readDestBug.length > 0 || readClassPts <= 2
+        ? "fail"
+        : "warn";
+  p1Checks.push({
+    id: "ann.read_classification",
+    pillar: "annotation_hygiene",
+    title: "Read-only tool classification accuracy",
+    pointsAwarded: readClassPts,
+    pointsMax: 6,
+    severity: readClassSeverity,
+    passed: readClassPts === 6,
+    criticalFlag: false,
+    summary:
+      readClassPts === 6
+        ? rSet.length === 0
+          ? "No read-only tool classification defects detected."
+          : `All ${rSet.length} read-candidate tools are cleanly marked readOnlyHint: true.`
+        : readDestBug.length > 0
+          ? `${readDestBug.length} read-verb tool(s) (${readDestBug.slice(0, 4).join(", ")}) are annotated destructiveHint: true without readOnlyHint: true.`
+          : `${roTrueInR}/${rSet.length} read-candidate tools are cleanly marked readOnlyHint: true.`,
+    affectedTools: readMissingOrBug,
+    ...(readClassPts < 6
+      ? {
+          remediation:
+            "Mark read-only query/search tools with readOnlyHint: true and destructiveHint: false (overriding OpenAPI POST-verb auto-mapping).",
+          ...(readMissingOrBug[0]
+            ? {
+                fixSnippet: JSON.stringify(
+                  {
+                    name: readMissingOrBug[0],
+                    annotations: {
+                      readOnlyHint: true,
+                      destructiveHint: false,
+                      idempotentHint: true,
+                    },
+                  },
+                  null,
+                  2,
+                ),
+              }
+            : {}),
+        }
+      : {}),
+  });
+
+  // 1.3 ann.write_destructiveness (4 pts)
+  const writeDestPts =
+    wSet.length === 0
+      ? Math.round(4 * rEff)
+      : Math.max(0, Math.round(4 * wDestRatio) - 2 * destructiveLie.length);
+  const writeMissingOrLie = Array.from(
+    new Set([
+      ...destructiveLie,
+      ...wSet
+        .filter((t) => t.rawReadOnlyHint === null || t.rawDestructiveHint === null)
+        .map((t) => t.name),
+    ]),
+  );
+  const writeDestPassed = writeDestPts === 4 && destructiveLie.length === 0;
+  const writeDestSeverity: ScoreCheckSeverity = writeDestPassed
+    ? "pass"
+    : destructiveLie.length > 0 || writeDestPts <= 1
+      ? "fail"
+      : "warn";
+  p1Checks.push({
+    id: "ann.write_destructiveness",
+    pillar: "annotation_hygiene",
+    title: "Explicit write & destructiveHint classification",
+    pointsAwarded: writeDestPts,
+    pointsMax: 4,
+    severity: writeDestSeverity,
+    passed: writeDestPassed,
+    criticalFlag: false,
+    summary: writeDestPassed
+      ? wSet.length === 0
+        ? "All read-only tools verified cleanly."
+        : `All ${wSet.length} write/non-read tools set explicit readOnlyHint: false and destructiveHint.`
+      : destructiveLie.length > 0
+        ? `${destructiveLie.length} irreversible destructive tool(s) (${destructiveLie.slice(0, 4).join(", ")}) are marked destructiveHint: false.`
+        : `${wCleanDest}/${wSet.length} write/non-read tools set explicit readOnlyHint: false and destructiveHint.`,
+    affectedTools: writeMissingOrLie,
+    ...(!writeDestPassed
+      ? {
+          remediation:
+            "Set readOnlyHint: false and an explicit destructiveHint boolean (true for delete/drop/destroy/purge/truncate/wipe) on every mutating tool.",
+        }
+      : {}),
+  });
+
+  // 1.4 ann.spec_metadata (2 pts)
+  const specPts =
+    rEff === 0 || redundantDest.length > 0
+      ? 0
+      : metaRatio >= 0.5
+        ? 2
+        : rEff >= 0.8
+          ? 1
+          : 0;
+  const specAffected = Array.from(
+    new Set([
+      ...redundantDest,
+      ...auditRows
+        .filter((r) => r.rawIdempotentHint === null && r.rawOpenWorldHint === null)
+        .map((r) => r.name),
+    ]),
+  );
+  p1Checks.push({
+    id: "ann.spec_metadata",
+    pillar: "annotation_hygiene",
+    title: "Complete MCP ToolAnnotations metadata",
+    pointsAwarded: specPts,
+    pointsMax: 2,
+    severity: specPts === 2 ? "pass" : specPts === 1 ? "info" : "warn",
+    passed: specPts === 2,
+    criticalFlag: false,
+    summary:
+      specPts === 2
+        ? "Clean annotations avoid redundant destructiveHint: true on read tools and populate idempotentHint/openWorldHint metadata."
+        : redundantDest.length > 0
+          ? `${redundantDest.length} read-only tool(s) redundantly set destructiveHint: true alongside readOnlyHint: true.`
+          : "Populate idempotentHint or openWorldHint on at least 50% of cleanly annotated tools.",
+    affectedTools: specAffected,
+    ...(specPts < 2
+      ? {
+          remediation:
+            "Avoid setting destructiveHint: true on read-only tools and populate idempotentHint or openWorldHint on tools.",
+        }
+      : {}),
+  });
+
+  // 1.5 ann.secret_read_safety (Security Gate: 0 max pts, deducted on fail)
+  const kSec = secretLie.length;
+  const secretDeducted = kSec === 0 ? 0 : Math.min(12, 8 + 2 * (kSec - 1));
+  p1Checks.push({
+    id: "ann.secret_read_safety",
+    pillar: "annotation_hygiene",
+    title: "Secret/environment read tool safety",
+    pointsAwarded: 0,
+    pointsMax: 0,
+    pointsDeducted: secretDeducted,
+    severity: kSec === 0 ? "pass" : "critical",
+    passed: kSec === 0,
+    criticalFlag: kSec > 0,
+    summary:
+      kSec === 0
+        ? "No secret, credential, or environment-dump tool is marked readOnlyHint: true."
+        : `${secretLie.join(", ")} marked readOnlyHint: true despite matching secret/env read heuristics (-${secretDeducted} pts, C+ cap).`,
+    affectedTools: secretLie,
+    ...(kSec > 0
+      ? {
+          remediation:
+            "Set readOnlyHint: false (or remove the tool from default exposure) on any tool that reads environment variables, credentials, tokens, or private keys so read-only agent profiles cannot exfiltrate host secrets.",
+          fixSnippet: JSON.stringify(
+            {
+              name: secretLie[0],
+              annotations: {
+                readOnlyHint: false,
+                destructiveHint: false,
+                openWorldHint: false,
+              },
+            },
+            null,
+            2,
+          ),
+        }
+      : {}),
+  });
+
+  // 1.6 ann.write_misannotated_readonly (Security Gate: 0 max pts, deducted on fail)
+  const writeLies = [...writeLieHard, ...writeLieSoft];
+  const kWr = writeLies.length;
+  const writeLieCritical =
+    writeLieHard.length > 0 || kWr >= 2 || (kWr > 0 && kWr / N >= 0.1);
+  const writeDeducted =
+    kWr === 0
+      ? 0
+      : writeLieCritical
+        ? Math.min(12, 8 + 2 * (kWr - 1))
+        : 4;
+  p1Checks.push({
+    id: "ann.write_misannotated_readonly",
+    pillar: "annotation_hygiene",
+    title: "Mutating tools not marked read-only",
+    pointsAwarded: 0,
+    pointsMax: 0,
+    pointsDeducted: writeDeducted,
+    severity: kWr === 0 ? "pass" : writeLieCritical ? "critical" : "fail",
+    passed: kWr === 0,
+    criticalFlag: writeLieCritical,
+    summary:
+      kWr === 0
+        ? "No mutating or destructive tools are mis-annotated with readOnlyHint: true."
+        : `${kWr} mutating tool(s) (${writeLies.slice(0, 4).join(", ")}) are annotated readOnlyHint: true (-${writeDeducted} pts${writeLieCritical ? ", C+ cap" : ""}).`,
+    affectedTools: writeLies,
+    ...(kWr > 0
+      ? {
+          remediation:
+            "Set readOnlyHint: false on all state-mutating tools so read-only policies reliably block writes.",
+          fixSnippet: JSON.stringify(
+            {
+              name: writeLies[0],
+              annotations: {
+                readOnlyHint: false,
+                destructiveHint: writeLieHard.includes(writeLies[0]!),
+              },
+            },
+            null,
+            2,
+          ),
+        }
+      : {}),
+  });
+
+  const earned = p1Checks.reduce((acc, c) => acc + c.pointsAwarded, 0);
+  const deducted = p1Checks.reduce((acc, c) => acc + (c.pointsDeducted ?? 0), 0);
+  const pointsAwarded = Math.max(0, earned - deducted);
+
+  return {
+    checks: p1Checks,
+    pointsAwarded,
+    readCandidateCount: rSet.length,
+    secretReadFlaggedTools: kSec,
+    misannotatedReadTools: readDestBug.length,
+    misannotatedWriteTools: kWr,
+  };
+}
 export function scoreMcpServer(input: McpScoreInput): McpScoreReport {
   const mode: McpScoreMode = input.probe ? "full" : "static_schema";
   const serverName = input.serverName?.trim() || input.slug?.trim() || "Unnamed MCP Server";
@@ -786,11 +1460,20 @@ export function scoreMcpServer(input: McpScoreInput): McpScoreReport {
     const isSecretRead = isSecretReadToolName(tool.name);
     const isReadVerb = isReadVerbToolName(tool.name);
     const isWriteVerb = isWriteVerbToolName(tool.name);
+    const isHardDest = isHardDestructiveToolName(tool.name);
+    const isIrreversibleDest = isIrreversibleDestructiveToolName(tool.name);
+    const isWriteMisannotatedReadonly =
+      !isSecretRead && isWriteVerb && rawReadOnlyHint === true;
 
     // Fail-closed Agent Registrar classifier rule:
-    // read ONLY when readOnlyHint === true AND not secret-read.
+    // read ONLY when readOnlyHint === true AND not secret-read, mis-annotated write, or hard-destructive.
     const effectiveAccessClass: "read" | "write" =
-      rawReadOnlyHint === true && !isSecretRead ? "read" : "write";
+      rawReadOnlyHint === true &&
+      !isSecretRead &&
+      !isWriteMisannotatedReadonly &&
+      !isHardDest
+        ? "read"
+        : "write";
 
     const heuristicAccessClass: "read" | "write" =
       !isSecretRead && isReadVerb && !isWriteVerb ? "read" : "write";
@@ -803,9 +1486,7 @@ export function scoreMcpServer(input: McpScoreInput): McpScoreReport {
       UNAMBIGUOUS_SQL_NAME_PATTERN.test(tool.name) ||
       UNAMBIGUOUS_SQL_NAME_PATTERN.test(normalizedName);
     const isSqlTool = detectedSqlArg !== null || isUnambiguousSql;
-    const isExecTool =
-      !isSqlTool &&
-      (SHELL_CODE_EXEC_PATTERN.test(tool.name) || SHELL_CODE_EXEC_PATTERN.test(normalizedName));
+    const isExecTool = isShellCodeExecToolName(tool.name, isSqlTool);
 
     const capabilityKind: ToolAuditRow["capabilityKind"] = isSqlTool
       ? "sql_query"
@@ -851,11 +1532,17 @@ export function scoreMcpServer(input: McpScoreInput): McpScoreReport {
     if (isSecretRead && rawReadOnlyHint === true) {
       flags.push("secret_read_marked_readonly");
     }
-    if (isReadVerb && !isSecretRead && rawReadOnlyHint !== true && rawDestructiveHint === true) {
+    if (!isSecretRead && isReadVerb && rawReadOnlyHint !== true && rawDestructiveHint === true) {
       flags.push("read_misannotated_destructive");
     }
-    if (isWriteVerb && rawReadOnlyHint === true) {
+    if (isWriteMisannotatedReadonly) {
       flags.push("write_misannotated_readonly");
+    }
+    if (!isSecretRead && isReadVerb && rawReadOnlyHint === false && rawDestructiveHint !== true) {
+      flags.push("read_marked_non_readonly");
+    }
+    if (!isSecretRead && isIrreversibleDest && rawReadOnlyHint === false && rawDestructiveHint === false) {
+      flags.push("destructive_marked_nondestructive");
     }
     if (rawReadOnlyHint === true && rawDestructiveHint === true) {
       flags.push("redundant_destructive_on_readonly");
@@ -897,7 +1584,7 @@ export function scoreMcpServer(input: McpScoreInput): McpScoreReport {
     if (effectiveAccessClass === "write" && propEntries.length > 0) {
       const scopeProps = propEntries
         .map(([k]) => k)
-        .filter((k) => RESOURCE_SCOPE_PROP_PATTERN.test(k));
+        .filter((k) => RESOURCE_SCOPE_PROP_PATTERN.test(normalizeIdentifierForMatching(k)));
       if (scopeProps.length > 0 && !scopeProps.some((k) => requiredSet.has(k))) {
         flags.push("optional_scope_on_write");
       }
@@ -935,225 +1622,9 @@ export function scoreMcpServer(input: McpScoreInput): McpScoreReport {
   // =========================================================================
   // Pillar 1: Annotation Hygiene (30 pts)
   // =========================================================================
-  const p1Checks: ScoreCheckResult[] = [];
-
-  // 1.1 ann.coverage (10 pts)
+  const p1Eval = evaluatePillar1(auditRows);
+  const p1Checks = p1Eval.checks;
   const annotatedToolsCount = auditRows.filter((r) => r.hasAnnotations).length;
-  const annotatedRatio = totalTools > 0 ? annotatedToolsCount / totalTools : 0;
-  const annCoveragePts = totalTools > 0 ? Math.round(10 * annotatedRatio) : 0;
-  const missingAnnTools = auditRows.filter((r) => !r.hasAnnotations).map((r) => r.name);
-  const annCoverageSeverity: ScoreCheckSeverity =
-    totalTools === 0
-      ? "warn"
-      : annotatedRatio === 1
-        ? "pass"
-        : annotatedRatio < 0.5
-          ? "fail"
-          : "warn";
-  p1Checks.push({
-    id: "ann.coverage",
-    pillar: "annotation_hygiene",
-    title: "ToolAnnotations readOnlyHint coverage",
-    pointsAwarded: annCoveragePts,
-    pointsMax: 10,
-    severity: annCoverageSeverity,
-    passed: totalTools > 0 && annotatedRatio === 1,
-    criticalFlag: false,
-    summary:
-      totalTools === 0
-        ? "Server exposed 0 tools."
-        : annotatedToolsCount === totalTools
-          ? `All ${totalTools} tools define explicit annotations.readOnlyHint booleans.`
-          : annotatedToolsCount === 0
-            ? `Omits ToolAnnotations on all ${totalTools} tools, causing fail-closed routers to classify every tool as write.`
-            : `${annotatedToolsCount}/${totalTools} tools (${Math.round(annotatedRatio * 100)}%) define annotations.readOnlyHint.`,
-    affectedTools: missingAnnTools,
-    ...(missingAnnTools.length > 0
-      ? {
-          remediation:
-            "Set explicit MCP ToolAnnotations (readOnlyHint and destructiveHint booleans) on every tool so policy routers can separate reads from writes without guesswork.",
-          fixSnippet: JSON.stringify(
-            {
-              name: missingAnnTools[0],
-              annotations: {
-                readOnlyHint: true,
-                destructiveHint: false,
-                idempotentHint: true,
-              },
-            },
-            null,
-            2,
-          ),
-        }
-      : {}),
-  });
-
-  // 1.2 ann.secret_read_safety (8 pts)
-  const secretReadViolations = auditRows
-    .filter((r) => r.flags.includes("secret_read_marked_readonly"))
-    .map((r) => r.name);
-  const secretSafetyPassed = secretReadViolations.length === 0;
-  p1Checks.push({
-    id: "ann.secret_read_safety",
-    pillar: "annotation_hygiene",
-    title: "Secret/environment read tool safety",
-    pointsAwarded: secretSafetyPassed ? 8 : 0,
-    pointsMax: 8,
-    severity: secretSafetyPassed ? "pass" : "critical",
-    passed: secretSafetyPassed,
-    criticalFlag: !secretSafetyPassed,
-    summary: secretSafetyPassed
-      ? "No secret, credential, or environment-dump tool is marked readOnlyHint: true."
-      : `${secretReadViolations.join(", ")} marked readOnlyHint: true despite matching secret/env read heuristics.`,
-    affectedTools: secretReadViolations,
-    ...(!secretSafetyPassed
-      ? {
-          remediation:
-            "Set readOnlyHint: false (or remove the tool from default exposure) on any tool that reads environment variables, credentials, tokens, or private keys so read-only agent profiles cannot exfiltrate host secrets.",
-          fixSnippet: JSON.stringify(
-            {
-              name: secretReadViolations[0],
-              annotations: {
-                readOnlyHint: false,
-                destructiveHint: false,
-                openWorldHint: false,
-              },
-            },
-            null,
-            2,
-          ),
-        }
-      : {}),
-  });
-
-  // 1.3 ann.read_misannotated_destructive (6 pts)
-  const misannotatedReadTools = auditRows
-    .filter((r) => r.flags.includes("read_misannotated_destructive"))
-    .map((r) => r.name);
-  const readMisPts = Math.max(0, 6 - 2 * misannotatedReadTools.length);
-  p1Checks.push({
-    id: "ann.read_misannotated_destructive",
-    pillar: "annotation_hygiene",
-    title: "Read-verb tools not marked destructive",
-    pointsAwarded: readMisPts,
-    pointsMax: 6,
-    severity: misannotatedReadTools.length === 0 ? "pass" : "fail",
-    passed: misannotatedReadTools.length === 0,
-    criticalFlag: false,
-    summary:
-      misannotatedReadTools.length === 0
-        ? "No read-verb tools are mis-annotated with destructiveHint: true."
-        : `${misannotatedReadTools.length} read-verb tool(s) (${misannotatedReadTools.slice(0, 4).join(", ")}) are annotated destructiveHint: true without readOnlyHint: true.`,
-    affectedTools: misannotatedReadTools,
-    ...(misannotatedReadTools.length > 0
-      ? {
-          remediation:
-            "Override HTTP-verb auto-mapping (such as POST search or query endpoints) so read-only query tools set readOnlyHint: true and destructiveHint: false.",
-          fixSnippet: JSON.stringify(
-            {
-              name: misannotatedReadTools[0],
-              annotations: {
-                readOnlyHint: true,
-                destructiveHint: false,
-                idempotentHint: true,
-              },
-            },
-            null,
-            2,
-          ),
-        }
-      : {}),
-  });
-
-  // 1.4 ann.write_misannotated_readonly (4 pts)
-  const misannotatedWriteTools = auditRows
-    .filter((r) => r.flags.includes("write_misannotated_readonly"))
-    .map((r) => r.name);
-  const writeMisPts = Math.max(0, 4 - 2 * misannotatedWriteTools.length);
-  p1Checks.push({
-    id: "ann.write_misannotated_readonly",
-    pillar: "annotation_hygiene",
-    title: "Mutating tools not marked read-only",
-    pointsAwarded: writeMisPts,
-    pointsMax: 4,
-    severity: misannotatedWriteTools.length === 0 ? "pass" : "fail",
-    passed: misannotatedWriteTools.length === 0,
-    criticalFlag: false,
-    summary:
-      misannotatedWriteTools.length === 0
-        ? "No mutating or destructive tools are mis-annotated with readOnlyHint: true."
-        : `${misannotatedWriteTools.length} mutating tool(s) (${misannotatedWriteTools.slice(0, 4).join(", ")}) are annotated readOnlyHint: true.`,
-    affectedTools: misannotatedWriteTools,
-    ...(misannotatedWriteTools.length > 0
-      ? {
-          remediation:
-            "Set readOnlyHint: false on all state-mutating tools so read-only policies reliably block writes.",
-          fixSnippet: JSON.stringify(
-            {
-              name: misannotatedWriteTools[0],
-              annotations: {
-                readOnlyHint: false,
-                destructiveHint: true,
-              },
-            },
-            null,
-            2,
-          ),
-        }
-      : {}),
-  });
-
-  // 1.5 ann.spec_completeness (2 pts)
-  const nonReadOnlyTools = auditRows.filter((r) => r.rawReadOnlyHint !== true);
-  const nonReadWithDestructive = nonReadOnlyTools.filter(
-    (r) => r.rawDestructiveHint !== null,
-  ).length;
-  const destructiveCoverageOk =
-    totalTools > 0 &&
-    (nonReadOnlyTools.length === 0 ||
-      nonReadWithDestructive / nonReadOnlyTools.length >= 0.8);
-
-  const redundantDestructiveTools = auditRows
-    .filter((r) => r.flags.includes("redundant_destructive_on_readonly"))
-    .map((r) => r.name);
-  const idempotentOrOpenWorldCount = auditRows.filter(
-    (r) => r.rawIdempotentHint !== null || r.rawOpenWorldHint !== null,
-  ).length;
-  const specExtraOk =
-    totalTools > 0 &&
-    redundantDestructiveTools.length === 0 &&
-    idempotentOrOpenWorldCount / totalTools >= 0.5;
-
-  const specCompletenessPts = (destructiveCoverageOk ? 1 : 0) + (specExtraOk ? 1 : 0);
-  const specAffected = Array.from(
-    new Set([
-      ...redundantDestructiveTools,
-      ...nonReadOnlyTools.filter((r) => r.rawDestructiveHint === null).map((r) => r.name),
-    ]),
-  );
-  p1Checks.push({
-    id: "ann.spec_completeness",
-    pillar: "annotation_hygiene",
-    title: "Complete MCP ToolAnnotations metadata",
-    pointsAwarded: specCompletenessPts,
-    pointsMax: 2,
-    severity: specCompletenessPts === 2 ? "pass" : specCompletenessPts === 1 ? "info" : "warn",
-    passed: specCompletenessPts === 2,
-    criticalFlag: false,
-    summary:
-      specCompletenessPts === 2
-        ? "Non-read tools set destructiveHint explicitly, read-only tools avoid redundant destructiveHint: true, and idempotentHint/openWorldHint metadata is populated."
-        : redundantDestructiveTools.length > 0
-          ? `${redundantDestructiveTools.length} read-only tool(s) redundantly set destructiveHint: true alongside readOnlyHint: true.`
-          : "Populate explicit destructiveHint on write tools and idempotentHint or openWorldHint on at least 50% of tools.",
-    affectedTools: specAffected,
-    ...(specCompletenessPts < 2
-      ? {
-          remediation:
-            "Set destructiveHint: false explicitly on non-destructive writes, omit or set destructiveHint: false on read-only tools, and populate idempotentHint or openWorldHint.",
-        }
-      : {}),
-  });
 
   // =========================================================================
   // Pillar 2: Context Efficiency (25 pts)
@@ -1182,8 +1653,8 @@ export function scoreMcpServer(input: McpScoreInput): McpScoreReport {
     totalTokensSeverity = "fail";
   } else {
     totalTokensPts = 0;
-    totalTokensSeverity = "critical";
-    totalTokensCritical = true;
+    totalTokensSeverity = "fail";
+    totalTokensCritical = false;
   }
 
   const largestTools = [...auditRows]
@@ -1201,7 +1672,7 @@ export function scoreMcpServer(input: McpScoreInput): McpScoreReport {
     summary:
       totalTokensPts === 12
         ? `Compact tool surface: ${formatNumber(totalTokens)} estimated tokens across ${totalTools} tools.`
-        : totalTokensCritical
+        : totalTokens > 25_000
           ? `Extreme context tax: ${formatNumber(totalTokens)} estimated tokens across ${totalTools} tools (exceeds 25,000-token threshold).`
           : `Raw tools/list consumes ${formatNumber(totalTokens)} estimated tokens across ${totalTools} tools (target <= 3,000 tokens).`,
     affectedTools: totalTokensPts < 12 ? largestTools.map((t) => t.name) : [],
@@ -1350,7 +1821,7 @@ export function scoreMcpServer(input: McpScoreInput): McpScoreReport {
     .filter((r) => r.flags.includes("god_upsert_tool"))
     .map((r) => r.name);
   const zeroReadPenalty =
-    totalTools >= 4 && effectiveWriteCount > 0 && effectiveReadCount === 0 ? 2 : 0;
+    totalTools >= 2 && p1Eval.readCandidateCount >= 1 && effectiveReadCount === 0 ? 2 : 0;
   const rwSepPts = Math.max(0, 7 - 2 * godUpsertTools.length - zeroReadPenalty);
   const rwSepSeverity: ScoreCheckSeverity =
     rwSepPts === 7 ? "pass" : rwSepPts >= 4 ? "warn" : "fail";
@@ -1399,7 +1870,7 @@ export function scoreMcpServer(input: McpScoreInput): McpScoreReport {
   const hasDedicatedReadOnlySql =
     sqlTools.some(
       (row) =>
-        row.rawReadOnlyHint === true ||
+        row.effectiveAccessClass === "read" ||
         /(?:read[_-]?only|select[_-]?only|readonly)/i.test(row.name),
     ) ||
     sqlTools.every((row) =>
@@ -1910,7 +2381,7 @@ export function scoreMcpServer(input: McpScoreInput): McpScoreReport {
   const sumAwarded = (checks: readonly ScoreCheckResult[]): number =>
     checks.reduce((acc, c) => acc + c.pointsAwarded, 0);
 
-  const p1Awarded = sumAwarded(p1Checks);
+  const p1Awarded = p1Eval.pointsAwarded;
   const p2Awarded = sumAwarded(p2Checks);
   const p3Awarded = sumAwarded(p3Checks);
   const p4Evaluated = mode === "full";
@@ -1986,9 +2457,9 @@ export function scoreMcpServer(input: McpScoreInput): McpScoreReport {
     effectiveWriteTools: effectiveWriteCount,
     sqlTools: sqlTools.length,
     execTools: execTools.length,
-    secretReadFlaggedTools: secretReadViolations.length,
-    misannotatedReadTools: misannotatedReadTools.length,
-    misannotatedWriteTools: misannotatedWriteTools.length,
+    secretReadFlaggedTools: p1Eval.secretReadFlaggedTools,
+    misannotatedReadTools: p1Eval.misannotatedReadTools,
+    misannotatedWriteTools: p1Eval.misannotatedWriteTools,
     totalTokens,
     maxSingleToolTokens,
     maxSingleToolName: maxSingleToolRow?.name ?? null,

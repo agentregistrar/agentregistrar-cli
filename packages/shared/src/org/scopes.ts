@@ -1,7 +1,8 @@
 /**
  * Browser-safe Org Management API scope vocabulary and metadata.
  *
- * Browser-safe metadata with zero Node built-ins.
+ * Re-exported by `@agentregistrar/shared/client` so `apps/portal` can render
+ * risk-tiered scope pickers without importing Node built-ins.
  */
 
 export const ORG_API_KEY_SCOPES = [

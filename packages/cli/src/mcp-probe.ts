@@ -1,6 +1,10 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
+  JWT_BEARER_GRANT_TYPE,
+  WAG_GRANT_PROFILE,
+} from "@agentregistrar/shared/constants/wag";
+import {
   detectArgvSecrets,
   redactStdioArgs,
   sanitizeHttpUrl,
@@ -9,6 +13,62 @@ import {
   type McpTransportProbe,
 } from "@agentregistrar/shared/mcp-score";
 import { installUpstreamSamplingGuard } from "./router/sampling-guard.js";
+
+export interface McpHttpWagProbeMetadata extends McpHttpProbeMetadata {
+  /** RFC 8414 `grant_types_supported` values advertised by the Authorization Server. */
+  grantTypesSupported: string[];
+  /** RFC 8414 `authorization_grant_profiles_supported` values advertised by the Authorization Server. */
+  authorizationGrantProfilesSupported: string[];
+  /**
+   * True when the Authorization Server advertises both
+   * `urn:ietf:params:oauth:grant-type:jwt-bearer` and
+   * `urn:ietf:params:oauth:grant-profile:wag`.
+   */
+  supportsWag: boolean;
+}
+
+export type McpHttpTransportProbe = {
+  transport: "http";
+  http: McpHttpWagProbeMetadata;
+};
+
+function extractStringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string") {
+      const trimmed = item.trim();
+      if (trimmed.length > 0 && !out.includes(trimmed)) {
+        out.push(trimmed);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Extracts `grant_types_supported` and `authorization_grant_profiles_supported`
+ * from RFC 8414 / OIDC Authorization Server metadata and determines whether the
+ * server advertises Workload Authorization Grant (WAG) support.
+ */
+export function detectWagSupportFromAsMetadata(asDoc: Record<string, unknown>): {
+  grantTypesSupported: string[];
+  authorizationGrantProfilesSupported: string[];
+  supportsWag: boolean;
+} {
+  const grantTypesSupported = extractStringList(asDoc.grant_types_supported);
+  const authorizationGrantProfilesSupported = extractStringList(
+    asDoc.authorization_grant_profiles_supported,
+  );
+  const supportsWag =
+    grantTypesSupported.includes(JWT_BEARER_GRANT_TYPE) &&
+    authorizationGrantProfilesSupported.includes(WAG_GRANT_PROFILE);
+  return {
+    grantTypesSupported,
+    authorizationGrantProfilesSupported,
+    supportsWag,
+  };
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -49,7 +109,7 @@ async function fetchJsonWithTimeout(
       method: "GET",
       headers: {
         accept: "application/json",
-        "user-agent": "agentregistrar-cli/0.3.0",
+        "user-agent": "agentregistrar-cli/0.4.0",
       },
       redirect: "follow",
       signal: AbortSignal.timeout(timeoutMs),
@@ -112,6 +172,7 @@ function buildAsMetadataCandidateUrls(issuerUrls: readonly string[]): string[] {
     const cleanPath = parsed.pathname.replace(/\/+$/, "");
     if (cleanPath && cleanPath !== "/") {
       add(`${parsed.origin}/.well-known/oauth-authorization-server${cleanPath}`);
+      add(`${parsed.origin}${cleanPath}/.well-known/oauth-authorization-server`);
       add(`${parsed.origin}/.well-known/openid-configuration${cleanPath}`);
       add(`${parsed.origin}${cleanPath}/.well-known/openid-configuration`);
     }
@@ -143,14 +204,14 @@ function isValidAsMetadata(doc: Record<string, unknown>): boolean {
  * - HTTPS transport check (localhost/127.0.0.1 exempt)
  * - Unauthenticated initialize probe (HTTP 401 + WWW-Authenticate resource_metadata)
  * - RFC 9728 /.well-known/oauth-protected-resource discovery
- * - RFC 8414 / OIDC authorization server metadata (PKCE S256, DCR, SEP-991 CIMD)
+ * - RFC 8414 / OIDC authorization server metadata (PKCE S256, DCR, SEP-991 CIMD, WAG)
  */
 export async function probeHttpMcpServer(params: {
   url: string;
   introspectLatencyMs: number | null;
   authUsed: boolean;
   timeoutMs?: number;
-}): Promise<McpTransportProbe> {
+}): Promise<McpHttpTransportProbe> {
   const probeTimeoutMs = Math.min(params.timeoutMs ?? 8_000, 8_000);
   const parsed = new URL(params.url);
   const sanitizedUrl = sanitizeHttpUrl(params.url);
@@ -174,7 +235,7 @@ export async function probeHttpMcpServer(params: {
         capabilities: {},
         clientInfo: {
           name: "agentregistrar-score-probe",
-          version: "0.3.0",
+          version: "0.4.0",
         },
       },
     });
@@ -184,7 +245,7 @@ export async function probeHttpMcpServer(params: {
       headers: {
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
-        "user-agent": "agentregistrar-cli/0.3.0",
+        "user-agent": "agentregistrar-cli/0.4.0",
       },
       body: initBody,
       redirect: "follow",
@@ -201,7 +262,7 @@ export async function probeHttpMcpServer(params: {
         method: "GET",
         headers: {
           accept: "text/event-stream, application/json",
-          "user-agent": "agentregistrar-cli/0.3.0",
+          "user-agent": "agentregistrar-cli/0.4.0",
         },
         redirect: "follow",
         signal: AbortSignal.timeout(probeTimeoutMs),
@@ -235,7 +296,7 @@ export async function probeHttpMcpServer(params: {
         const callHeaders: Record<string, string> = {
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
-          "user-agent": "agentregistrar-cli/0.3.0",
+          "user-agent": "agentregistrar-cli/0.4.0",
         };
         if (sessionId) {
           callHeaders["mcp-session-id"] = sessionId;
@@ -305,6 +366,9 @@ export async function probeHttpMcpServer(params: {
   let supportsPkceS256 = false;
   let supportsDcr = false;
   let supportsCimd = false;
+  let grantTypesSupported: string[] = [];
+  let authorizationGrantProfilesSupported: string[] = [];
+  let supportsWag = false;
 
   const issuerCandidates =
     discoveredAuthServers.length > 0 ? discoveredAuthServers : [parsed.origin];
@@ -331,10 +395,14 @@ export async function probeHttpMcpServer(params: {
     if (asDoc.client_id_metadata_document_supported === true) {
       supportsCimd = true;
     }
+    const wagInfo = detectWagSupportFromAsMetadata(asDoc);
+    grantTypesSupported = wagInfo.grantTypesSupported;
+    authorizationGrantProfilesSupported = wagInfo.authorizationGrantProfilesSupported;
+    supportsWag = wagInfo.supportsWag;
     break;
   }
 
-  const http: McpHttpProbeMetadata = {
+  const http: McpHttpWagProbeMetadata = {
     url: sanitizedUrl,
     usesHttps,
     isLocalhost,
@@ -345,6 +413,9 @@ export async function probeHttpMcpServer(params: {
     supportsPkceS256,
     supportsDcr,
     supportsCimd,
+    grantTypesSupported,
+    authorizationGrantProfilesSupported,
+    supportsWag,
     introspectLatencyMs: params.introspectLatencyMs,
     allowsUnauthenticatedAccess,
     authUsed: params.authUsed,
@@ -372,7 +443,7 @@ async function probeStdioUnauthenticatedListing(params: {
   }
 
   const client = new Client(
-    { name: "agentregistrar-score-probe", version: "0.3.0" },
+    { name: "agentregistrar-score-probe", version: "0.4.0" },
     { capabilities: {} },
   );
   installUpstreamSamplingGuard(client, { targetSlug: "score-probe" });

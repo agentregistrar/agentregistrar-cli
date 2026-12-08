@@ -6,6 +6,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./constants/wag": "./src/constants/wag.ts",
     "./schemas/pdp": "./src/schemas/pdp.ts",
     "./org/scopes": "./src/org/scopes.ts",
     "./mcp-score": "./src/mcp-score.ts"

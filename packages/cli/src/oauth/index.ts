@@ -26,18 +26,40 @@ import {
   saveUpstreamOAuthRecord,
   type StoredUpstreamOAuthRecord,
 } from "./store.js";
+import {
+  discoverTargetWagAuth,
+  exchangeWagForAccessToken,
+  mintBrokerWagAssertion,
+  WagAuthError,
+  WagUpstreamAuthProvider,
+  type BrokerWagAuthOptions,
+  type BrokerWagMintResponse,
+  type TargetWagDiscoveryResult,
+  type WagTokenExchangeResult,
+  type WagUpstreamAuthProviderOptions,
+} from "./wag-provider.js";
 
 export {
   AgentRegistrarOAuthProvider,
   UpstreamReauthRequiredError,
+  WagAuthError,
+  WagUpstreamAuthProvider,
   deleteUpstreamOAuthRecord,
+  discoverTargetWagAuth,
+  exchangeWagForAccessToken,
   getUpstreamOAuthPath,
   hasUpstreamOAuthTokens,
   loadUpstreamOAuthRecord,
+  mintBrokerWagAssertion,
   saveUpstreamOAuthRecord,
+  type BrokerWagAuthOptions,
+  type BrokerWagMintResponse,
   type CreateUpstreamOAuthProviderOptions,
   type OAuthTokenSecretBackend,
   type StoredUpstreamOAuthRecord,
+  type TargetWagDiscoveryResult,
+  type WagTokenExchangeResult,
+  type WagUpstreamAuthProviderOptions,
 };
 
 export interface AuthenticateMcpOAuthOptions {
