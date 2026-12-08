@@ -192,6 +192,17 @@ function asString(value: unknown): string | undefined {
   return undefined;
 }
 
+function parseModeDWagTargetPath(
+  requestPath: string | null | undefined,
+): string | null {
+  if (!requestPath) {
+    return null;
+  }
+  const cleanPath = requestPath.split("?")[0]?.trim() ?? "";
+  const match = /^\/wag\/([a-z0-9][a-z0-9_-]{0,63})(?:\/|$)/i.exec(cleanPath);
+  return match?.[1]?.toLowerCase() ?? null;
+}
+
 function extractGrpcRequestSignals(
   req: CheckRequest | undefined,
   config: SidecarConfig,
@@ -280,15 +291,22 @@ function extractGrpcRequestSignals(
     pickFirst(["x-ar-original-path", "x-ar-request-path", "request_path", "path"]) ??
     (http?.path ? http.path.trim() : null);
 
+  const wagPathTarget = parseModeDWagTargetPath(originalPath);
   const targetSlug =
     getHeader(httpHeaders, "x-ar-target-slug")?.trim() ??
     getHeader(httpHeaders, "x-ar-mcp-target")?.trim() ??
     pickFirst(["x-ar-target-slug", "x-ar-mcp-target", "target_slug", "mcp_target", "target"]) ??
+    wagPathTarget ??
     config.defaultMcpTarget;
 
   const requestedTool =
     getHeader(httpHeaders, "x-ar-requested-tool")?.trim() ??
     pickFirst(["x-ar-requested-tool", "requested_tool"]) ??
+    null;
+
+  const argsHash =
+    getHeader(httpHeaders, "x-ar-args-hash")?.trim() ??
+    pickFirst(["x-ar-args-hash", "args_hash"]) ??
     null;
 
   let requestedToolArguments: Record<string, unknown> | null = null;
@@ -333,6 +351,7 @@ function extractGrpcRequestSignals(
       rawAuthorizationToken,
       explicitAuthorizationToken: Boolean(explicitModeDToken),
       gatewayResourceUri,
+      argsHash,
       requestedTool,
       requestedToolArguments,
       targetSlug,

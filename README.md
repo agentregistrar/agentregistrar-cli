@@ -1,8 +1,8 @@
 # Agent Registrar CLI and In-VPC Sidecar
 
-Apache-2.0 customer-side MCP router, local scanner, Shareable Policy Packs, SQL and argument firewall, and in-VPC Envoy `ext_authz` sidecar for [Agent Registrar](https://agentregistrar.dev).
+Apache-2.0 customer-side MCP router, Workload Authorization Grant (WAG) & Transitive Federation CLI, local scanner, Shareable Policy Packs, SQL and argument firewall, and in-VPC Envoy `ext_authz` sidecar for [Agent Registrar](https://agentregistrar.dev).
 
-Keep upstream API keys, database URLs, SQL queries, and tool payloads strictly on your own machines or inside your VPC while enforcing deterministic tool allowlists, SQL dialect and column guards, Shadow Mode (`mode: "monitor"`), runaway loop circuit breakers, and Slack/Telegram step-up approvals across Cursor, Claude Code, Codex, VS Code, OpenClaw, and shared team agents.
+Keep upstream API keys, database URLs, SQL queries, and tool payloads strictly on your own machines or inside your VPC while enforcing deterministic tool allowlists, SQL dialect and column guards, Mode D WAG & `ar-gw-access+jwt` verification, Shadow Mode (`mode: "monitor"`), runaway loop circuit breakers, and Slack/Telegram step-up approvals across Cursor, Claude Code, Codex, VS Code, OpenClaw, Claude Managed Agents, and shared team agents.
 
 ## 30-second zero-account quickstart
 
@@ -31,27 +31,64 @@ agentregistrar --help
 arctl --help
 ```
 
+## Workload Authorization Grants (WAG) & Mode D Gateways
+
+Authenticate agents headlessly with zero long-lived static API keys (`draft-carleton-workload-authz-grant-02`, RFC 7523, RFC 8693, RFC 9728):
+
+```bash
+# Outbound WAG: onboard a WAG-enabled MCP server with zero secrets on disk
+agentregistrar targets add datadog https://mcp.datadog.example/mcp --wag
+
+# Mint a 45s oauth-wag+jwt or exchange via RFC 7523 / 1-step transitive RFC 8693
+agentregistrar wag info
+agentregistrar auth token --scope wag --agent agt_...
+agentregistrar wag mint --aud https://as.datadog.example --scope metrics:read
+agentregistrar wag exchange --resource https://mcp.datadog.example/mcp --scope metrics:read --header
+agentregistrar wag exchange --subject-token "$CLAUDE_WAG_JWT" --audience https://as.datadog.example --scope metrics:read
+
+# Manage trusted external WAG issuers (Claude Managed Agents / Claude Tag / Custom) & ES256 keys
+agentregistrar wag issuers add \
+  --label "Claude Managed Agents" \
+  --issuer-url https://identity.anthropic.com/agents \
+  --profile claude_tag \
+  --tenant-claim tenant=org_01example \
+  --team <team_uuid> \
+  --steward <human_uuid> \
+  --allow-outbound-wag \
+  --allowed-outbound-audience https://as.datadog.example \
+  --allowed-outbound-scope metrics:read
+agentregistrar wag rotate-key
+agentregistrar wag revoke-key <kid>
+
+# Inbound Mode D HTTP MCP router (offline multi-alg ES256/ES384/RS256/PS256/EdDSA verification)
+AR_GATEWAY_KEY="$AR_GATEWAY_KEY" agentregistrar router \
+  --listen 0.0.0.0:4311 \
+  --inbound-auth wag \
+  --public-url https://mcp.acme.example/mcp
+```
+
 ## What is in this repository
 
 This repository contains the Apache-2.0 customer-side MCP data plane only:
 
 | Package | Purpose |
 | :--- | :--- |
-| `packages/cli` (`@agentregistrar/cli`) | `agentregistrar` / `arctl` CLI: `scan`, `wrap`, `unwrap`, `packs`, `secrets` (`keychain://`, `op://`, `bw://`, `bws://`), `hook` (`PreToolUse` / `beforeShellExecution`), `router` (`--local`, `--local-approve`, `--stdio`, `--port 4310`), `targets` (`--oauth`, `--vault`), `sync`, `init`, `attest`, `policies`, `audit`, `agents`, `org`, `teams`, and `gateway` (`eject`, `sync-catalog`, `doctor`). |
-| `packages/gateway-sidecar` (`@agentregistrar/gateway-sidecar`) | Self-hostable in-VPC policy-sync sidecar exposing HTTP (`:4100`) and Envoy v3 gRPC `ext_authz` (`:4101`) for `agentgateway` and AWS Bedrock AgentCore Gateway. |
+| `packages/cli` (`@agentregistrar/cli` v0.4.1) | `agentregistrar` / `arctl` CLI: `wag` (`info`, `mint`, `exchange`, `rotate-key`, `revoke-key`, `issuers`), `scan`, `wrap`, `unwrap`, `packs`, `secrets` (`keychain://`, `op://`, `bw://`, `bws://`), `hook` (`PreToolUse` / `beforeShellExecution`), `router` (`--local`, `--local-approve`, `--stdio`, `--port 4310`, `--inbound-auth wag\|ar-as`), `targets` (`--wag`, `--oauth`, `--vault`), `sync`, `init`, `attest`, `policies`, `audit`, `agents`, `org`, `teams`, `gateways`, and `gateway` (`eject`, `sync-catalog`, `doctor`). |
+| `packages/gateway-sidecar` (`@agentregistrar/gateway-sidecar` v0.2.1) | Self-hostable in-VPC policy-sync sidecar exposing HTTP (`:4100`) and Envoy v3 gRPC `ext_authz` (`:4101`) with offline Mode D WAG & `ar-gw-access+jwt` verification for `agentgateway` and AWS Bedrock AgentCore Gateway. |
 | `packages/broker-core` (pure-TS PDP subset) | Zero-I/O fail-closed Policy Decision Point (`evaluate.ts`, `sql-inspector.ts`, `arg-rules.ts`, `tool-classifier.ts`, `glob.ts`). |
-| `packages/shared` (public PDP wire schemas) | Public Zod schemas and TypeScript types for policy snapshots, SQL/argument policies, decision events, and Org API key scopes. |
+| `packages/shared` (public PDP & WAG wire schemas) | Public Zod schemas, WAG constants, and TypeScript types for policy snapshots, SQL/argument policies, decision events, and Org API key scopes. |
 
 ## Core capabilities
 
+- **Workload Authorization Grants (WAG) & Transitive Federation:** Mint 45s ES256 `oauth-wag+jwt` assertions, connect headless `--wag` MCP servers with in-memory token auto-refresh, verify inbound multi-alg WAG / `ar-gw-access+jwt` tokens offline in `arctl router` and `gateway-sidecar`, and run 1-step RFC 8693 transitive federation (`Claude -> Agent Registrar -> Datadog`).
 - **Context token reduction:** `agentregistrar router` strips disallowed write and admin tools out of `tools/list` before they reach the model context, cutting token bloat and stopping permission-denied retry loops.
 - **SQL dialect and safety guards:** Pure-TypeScript fail-closed SQL tokenizer supporting `postgres`, `clickhouse`, `mysql`, `sqlite`, and `auto` profiles. Enforces `allowed_statement_classes`, `allowed_tables`, `denied_tables`, `denied_columns` (fail-closed on `SELECT *`), `require_where_on_write`, and `require_limit_on_select`, while blocking stacked queries, writable CTE smuggling, ClickHouse `url()`/`s3()`/`file()`/`remote()`/`INSERT INTO FUNCTION`, MySQL `/*!50000 ... */` executable comments, and SQLite `PRAGMA`/`ATTACH`.
 - **Declarative tool argument rules:** Safe glob, pipe (`|`) alternation, and typed operators (`eq`, `neq`, `in`, `not_in`, `glob`, `not_glob`, `prefix`, `contains`, `gt`, `gte`, `lt`, `lte`, `exists`) with `deny`, `allow_only`, and `stepup` actions plus symmetric 32-hex/dashed UUID canonicalization. Glob patterns also work across `allowed_tools`, `denied_tools`, and `stepup_tools`.
-- **Shadow Mode (`mode: "monitor"`):** Evaluates rules normally, logs `would_deny` metadata, and allows calls through so teams can validate policies before switching to `mode: "enforce"`.
+- **Shadow Mode (`mode: "monitor"`):** Evaluates monitor-mode rules normally, logs `would_deny` metadata, and allows calls through while NEVER overriding revoked/suspended agents or `enforce`-mode org/team ceilings.
 - **Repo-committed `.agentregistrar.yaml`:** Checked into git and discovered automatically by `sync` and `router`. Monotonically merges with cloud policy snapshots (`ar-pdp-snapshot+jwt`) when connected to an Agent Registrar Organization.
-- **Local secret vaults & upstream OAuth 2.1:** Resolve `keychain://`, `op://` (1Password CLI), `bw://`/`bws://` (Bitwarden CLI), and `$VAR` strictly in-memory (`agentregistrar secrets migrate`), and authenticate hosted Notion/Sentry/Linear/Cloudflare MCP servers via RFC 9728 + PKCE OAuth 2.1 (`agentregistrar targets add --oauth`).
+- **Local secret vaults & upstream OAuth 2.1 / WAG:** Resolve `keychain://`, `op://` (1Password CLI), `bw://`/`bws://` (Bitwarden CLI), and `$VAR` strictly in-memory (`agentregistrar secrets migrate`), and authenticate hosted MCP servers via headless WAG (`--wag`) or RFC 9728 + PKCE OAuth 2.1 (`--oauth`).
 - **Shell CLI hooks (`agentregistrar hook`):** Guard `psql`, `clickhouse-client`, `mysql`, `sqlite3`, `gh`, `git`, `railway`, `aws`, `kubectl`, and `terraform` in Claude Code, Cursor, and Codex using the exact same `.agentregistrar.yaml` policy engine and SQL inspector.
-- **Local instant approvals & MCP spec hardening:** Support MCP Elicitation (`elicitation/create`) with zero-self-approval native OS GUI dialog fallback (`--local-approve`), block unauthorized upstream `sampling/createMessage` hijacks fail-closed, and harden secret-read tool annotations.
+- **Local instant approvals & MCP spec hardening:** Support MCP Elicitation (`elicitation/create`) with zero-self-approval native OS GUI dialog fallback (`--local-approve`), block unauthorized upstream `sampling/createMessage` hijacks fail-closed, enforce PDP across `tools/call`, `resources/*`, and `prompts/*`, and harden secret-read tool annotations.
 - **Zero hosted data plane:** Upstream tokens stay in OS Keychain / secret vaults / `~/.agentregistrar/targets.json` (`0600`) or your VPC secret store (`k8s-secrets.example.yaml`). Raw SQL text, tool arguments, and responses never leave customer memory.
 
 ## Built-in Shareable Policy Packs
@@ -102,6 +139,7 @@ policy_rules:
 
 - **Interactive Policy Playground (zero login):** [https://agentregistrar.dev/playground](https://agentregistrar.dev/playground)
 - **MCP Server Compatibility Matrix:** [https://agentregistrar.dev/compatibility](https://agentregistrar.dev/compatibility)
+- **Workload Authorization Grant (WAG) Guide:** [https://agentregistrar.dev/docs/mcp-gateways/workload-authorization-grant/](https://agentregistrar.dev/docs/mcp-gateways/workload-authorization-grant/)
 - **Public documentation:** [https://agentregistrar.dev/docs/mcp-gateways/](https://agentregistrar.dev/docs/mcp-gateways/)
 - **Security reports:** `privacy@agentregistrar.dev`
 

@@ -41,12 +41,23 @@ const MISPLACED_TARGET_POLICY_KEYS = new Set([
   "priority",
 ]);
 
+export const LocalPolicyTargetAuthSchema = z
+  .object({
+    type: z.enum(["oauth2", "wag", "static_headers", "none"]),
+    audience: z.string().trim().min(1).max(2048).optional(),
+    token_endpoint: z.string().trim().min(1).max(2048).optional(),
+    scope: z.string().trim().min(1).max(1024).optional(),
+    aud_tenant: z.string().trim().min(1).max(256).optional(),
+  })
+  .strict();
+
 export const LocalPolicyTargetEntrySchema = z
   .object({
     name: z.string().trim().min(1).max(128).optional(),
     transport: z.enum(["http", "stdio"]).optional(),
     url: z.string().trim().min(1).optional(),
     headers: z.record(z.string(), z.string()).optional(),
+    auth: LocalPolicyTargetAuthSchema.optional(),
     command: z.string().trim().min(1).optional(),
     args: z.array(z.string()).optional(),
     env: z.record(z.string(), z.string()).optional(),
@@ -236,6 +247,7 @@ export async function loadLocalPolicyFile(
             args: cfg.args ?? existing?.args ?? [],
             env: cfg.env ?? existing?.env,
           }),
+      ...(cfg.auth ?? existing?.auth ? { auth: cfg.auth ?? existing?.auth } : {}),
       preset: cfg.preset ?? existing?.preset ?? "standard",
       tools: existing?.tools,
       tools_summary: existing?.tools_summary,

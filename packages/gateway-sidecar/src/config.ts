@@ -66,6 +66,12 @@ export interface SidecarConfig {
   auditQueueMaxSize: number;
   sidecarInstanceId: string;
   defaultMcpTarget: string;
+  /** Authoritative RFC 8707 gateway resource URI for Mode D `aud` verification. */
+  gatewayResourceUri: string | null;
+  /** Allow bounded SSRF-safe live JWKS refresh on unknown `kid` for external WAG issuers (default false). */
+  allowLiveWagJwksRefresh: boolean;
+  /** Dev-only opt-in to allow loopback/localhost URLs during live WAG JWKS fetches (default false). */
+  wagAllowLocalhost: boolean;
 }
 
 const RawEnvSchema = z.object({
@@ -99,6 +105,18 @@ const RawEnvSchema = z.object({
   AUDIT_QUEUE_MAX_SIZE: IntInRange(100, 50000, 2000),
   SIDECAR_INSTANCE_ID: z.string().trim().optional(),
   DEFAULT_MCP_TARGET: z.string().trim().optional(),
+  GATEWAY_RESOURCE_URI: z.preprocess(
+    (raw) => (raw === undefined || raw === "" ? undefined : raw),
+    HttpUrlSchema.optional(),
+  ),
+  ALLOW_LIVE_WAG_JWKS_REFRESH: z.preprocess(
+    (raw) => (raw === undefined || raw === "" ? "false" : raw),
+    BooleanEnvSchema,
+  ),
+  WAG_ALLOW_LOCALHOST: z.preprocess(
+    (raw) => (raw === undefined || raw === "" ? "false" : raw),
+    BooleanEnvSchema,
+  ),
 });
 
 /**
@@ -155,6 +173,9 @@ export function loadConfig(
       parsed.SIDECAR_INSTANCE_ID?.trim() ||
       `sidecar_${crypto.randomUUID().slice(0, 8)}`,
     defaultMcpTarget: parsed.DEFAULT_MCP_TARGET?.trim() || "",
+    gatewayResourceUri: parsed.GATEWAY_RESOURCE_URI ?? null,
+    allowLiveWagJwksRefresh: parsed.ALLOW_LIVE_WAG_JWKS_REFRESH,
+    wagAllowLocalhost: parsed.WAG_ALLOW_LOCALHOST,
   };
 }
 

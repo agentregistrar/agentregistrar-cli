@@ -501,6 +501,7 @@ export async function runTargetsCommand(
         "force-reauth": { type: "boolean", default: false },
         wag: { type: "boolean", default: false },
         aud: { type: "string" },
+        "token-endpoint": { type: "string" },
         scope: { type: "string" },
         "aud-tenant": { type: "string" },
         agent: { type: "string" },
@@ -590,6 +591,7 @@ export async function runTargetsCommand(
       );
     const useWag = parsed.values.wag;
     const wagAudOverride = parsed.values.aud?.trim() || undefined;
+    const wagTokenEndpointOverride = parsed.values["token-endpoint"]?.trim() || undefined;
     const wagScope = parsed.values.scope?.trim() || undefined;
     const wagAudTenant = parsed.values["aud-tenant"]?.trim() || undefined;
     const wagAgentId = parsed.values.agent?.trim() || undefined;
@@ -729,6 +731,7 @@ export async function runTargetsCommand(
       try {
         wagDiscovery = await discoverTargetWagAuth(targetInput, {
           audience: wagAudOverride,
+          tokenEndpoint: wagTokenEndpointOverride,
           timeoutMs,
         });
       } catch (err) {
@@ -743,11 +746,15 @@ export async function runTargetsCommand(
           EXIT_USAGE,
           "wag_discovery_failed",
           `Target '${targetInput}' did not expose RFC 9728 / RFC 8414 Authorization Server metadata (issuer and token_endpoint).`,
-          "Confirm the server serves /.well-known/oauth-protected-resource and /.well-known/oauth-authorization-server, or pass --aud <as_issuer>.",
+          "Confirm the server serves /.well-known/oauth-protected-resource and /.well-known/oauth-authorization-server, or pass --aud <as_issuer> and --token-endpoint <url>.",
         );
       }
 
-      if (!wagDiscovery.supportsJwtBearer && !wagDiscovery.supportsWagProfile) {
+      if (
+        !wagTokenEndpointOverride &&
+        !wagDiscovery.supportsJwtBearer &&
+        !wagDiscovery.supportsWagProfile
+      ) {
         throw new CliError(
           EXIT_USAGE,
           "wag_not_supported",
@@ -765,34 +772,38 @@ export async function runTargetsCommand(
         ...(wagAudTenant ? { aud_tenant: wagAudTenant } : {}),
       };
 
-      const wagProvider = new WagUpstreamAuthProvider({
-        targetSlug: slug,
-        targetUrl: targetInput,
-        audience: wagDiscovery.audience,
-        tokenEndpoint: wagDiscovery.tokenEndpoint,
-        scope: wagScope,
-        audTenant: wagAudTenant,
-        apiUrl: settings.apiUrl,
-        profile: globals.profile,
-        gatewayKey: settings.gatewayKey,
-        agentId: wagAgentId ?? settings.defaultAgentId,
-        timeoutMs,
-      });
+      // In --dry-run mode, never mint a live WAG assertion, never perform remote RFC 7523
+      // token exchange, and never mutate local targets.json.
+      if (!dryRun) {
+        const wagProvider = new WagUpstreamAuthProvider({
+          targetSlug: slug,
+          targetUrl: targetInput,
+          audience: wagDiscovery.audience,
+          tokenEndpoint: wagDiscovery.tokenEndpoint,
+          scope: wagScope,
+          audTenant: wagAudTenant,
+          apiUrl: settings.apiUrl,
+          profile: globals.profile,
+          gatewayKey: settings.gatewayKey,
+          agentId: wagAgentId ?? settings.defaultAgentId,
+          timeoutMs,
+        });
 
-      try {
-        wagIntrospectAccessToken = await wagProvider.getAccessToken(true);
-      } catch (err) {
-        if (err instanceof WagAuthError) {
-          throw new CliError(
-            err.status === 401 || err.status === 403 || err.code === "missing_broker_credentials"
-              ? EXIT_AUTH
-              : EXIT_ERROR,
-            err.code,
-            err.message,
-            err.hint,
-          );
+        try {
+          wagIntrospectAccessToken = await wagProvider.getAccessToken(true);
+        } catch (err) {
+          if (err instanceof WagAuthError) {
+            throw new CliError(
+              err.status === 401 || err.status === 403 || err.code === "missing_broker_credentials"
+                ? EXIT_AUTH
+                : EXIT_ERROR,
+              err.code,
+              err.message,
+              err.hint,
+            );
+          }
+          throw err;
         }
-        throw err;
       }
     } else if (useOAuth) {
       if (dryRun) {
@@ -885,45 +896,49 @@ export async function runTargetsCommand(
     }
 
     let introspected: Awaited<ReturnType<typeof introspectMcpTarget>>;
-    try {
-      introspected = await introspectMcpTarget({
-        transport,
-        url: transport === "http" ? targetInput : undefined,
-        headers: resolvedIntrospectHeaders,
-        command: parsedStdio?.command,
-        args: parsedStdio?.args,
-        env: resolvedIntrospectEnv,
-        timeoutMs,
-        ...(useOAuth ? { oauthTargetSlug: slug } : {}),
-      });
-    } catch (err) {
-      if (
-        !useWag &&
-        transport === "http" &&
-        err instanceof CliError &&
-        err.code === "mcp_oauth_required"
-      ) {
-        if (!wagHintDetected) {
-          try {
-            wagDiscovery = await discoverTargetWagAuth(targetInput, {
-              timeoutMs: Math.min(timeoutMs, 5_000),
-              probeWwwAuthenticate: true,
-            });
-            wagHintDetected = wagDiscovery.supportsWagProfile;
-          } catch {
-            // Keep original error if WAG probe fails.
+    if (useWag && dryRun) {
+      introspected = { transport, tools: [], serverInfo: undefined };
+    } else {
+      try {
+        introspected = await introspectMcpTarget({
+          transport,
+          url: transport === "http" ? targetInput : undefined,
+          headers: resolvedIntrospectHeaders,
+          command: parsedStdio?.command,
+          args: parsedStdio?.args,
+          env: resolvedIntrospectEnv,
+          timeoutMs,
+          ...(useOAuth ? { oauthTargetSlug: slug } : {}),
+        });
+      } catch (err) {
+        if (
+          !useWag &&
+          transport === "http" &&
+          err instanceof CliError &&
+          err.code === "mcp_oauth_required"
+        ) {
+          if (!wagHintDetected) {
+            try {
+              wagDiscovery = await discoverTargetWagAuth(targetInput, {
+                timeoutMs: Math.min(timeoutMs, 5_000),
+                probeWwwAuthenticate: true,
+              });
+              wagHintDetected = wagDiscovery.supportsWagProfile;
+            } catch {
+              // Keep original error if WAG probe fails.
+            }
+          }
+          if (wagHintDetected) {
+            throw new CliError(
+              EXIT_AUTH,
+              "mcp_wag_or_oauth_required",
+              "Server returned HTTP 401 and advertises Workload Authorization Grant (WAG) support.",
+              `Run 'agentregistrar targets add ${slug} ${targetInput} --wag' for headless zero-key auth, or retry with --oauth.`,
+            );
           }
         }
-        if (wagHintDetected) {
-          throw new CliError(
-            EXIT_AUTH,
-            "mcp_wag_or_oauth_required",
-            "Server returned HTTP 401 and advertises Workload Authorization Grant (WAG) support.",
-            `Run 'agentregistrar targets add ${slug} ${targetInput} --wag' for headless zero-key auth, or retry with --oauth.`,
-          );
-        }
+        throw err;
       }
-      throw err;
     }
 
     const sanitizedCatalogTools: PdpCatalogToolInput[] = [];

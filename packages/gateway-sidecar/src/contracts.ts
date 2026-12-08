@@ -21,7 +21,11 @@ import {
   PdpSnapshotOrgSchema,
   PdpSnapshotPayloadSchema as SharedPdpSnapshotPayloadSchema,
   PdpSnapshotPolicyRuleSchema,
+  PdpSnapshotPublicEc384JwkSchema,
   PdpSnapshotPublicEs256JwkSchema,
+  PdpSnapshotPublicOkpJwkSchema,
+  PdpSnapshotPublicRsaJwkSchema,
+  PdpSnapshotPublicWagJwkSchema,
   PdpSnapshotTargetSchema,
   PdpSnapshotTargetToolSchema,
   PdpSnapshotTeamSchema,
@@ -41,10 +45,12 @@ import {
 import {
   CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS,
   GW_ACCESS_TOKEN_TYP,
+  SUPPORTED_INBOUND_WAG_ALGS,
   WAG_MAX_CLOCK_SKEW_SECONDS,
   WAG_MAX_TTL_SECONDS,
   WAG_TYP,
   isKnownSharedWagIssuer,
+  type SupportedInboundWagAlg,
 } from "@agentregistrar/shared/constants/wag";
 
 /** ES256 algorithm identifier enforced across all Agent Registrar PDP JWTs. */
@@ -65,11 +71,13 @@ export const PDP_SNAPSHOT_JWT_TYP = "ar-pdp-snapshot+jwt";
 export {
   CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS,
   GW_ACCESS_TOKEN_TYP,
+  SUPPORTED_INBOUND_WAG_ALGS,
   WAG_MAX_CLOCK_SKEW_SECONDS,
   WAG_MAX_TTL_SECONDS,
   WAG_TYP,
   isKnownSharedWagIssuer,
 };
+export type { SupportedInboundWagAlg };
 
 const JWT_LIKE_PATTERN =
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/;
@@ -106,7 +114,11 @@ export {
   PdpSnapshotGatewayResourceSchema,
   PdpSnapshotOrgSchema,
   PdpSnapshotPolicyRuleSchema,
+  PdpSnapshotPublicEc384JwkSchema,
   PdpSnapshotPublicEs256JwkSchema,
+  PdpSnapshotPublicOkpJwkSchema,
+  PdpSnapshotPublicRsaJwkSchema,
+  PdpSnapshotPublicWagJwkSchema,
   PdpSnapshotTargetSchema,
   PdpSnapshotTargetToolSchema,
   PdpSnapshotTeamSchema,
@@ -234,6 +246,7 @@ export type {
   WorkloadIssuerProfile,
 } from "@agentregistrar/shared/schemas/pdp";
 
+export type PdpSnapshotPublicWagJwk = z.infer<typeof PdpSnapshotPublicWagJwkSchema>;
 export type LegacyEvaluateRequest = z.infer<typeof LegacyEvaluateRequestSchema>;
 export type PdpSnapshotPayload = z.infer<typeof PdpSnapshotPayloadSchema>;
 export type PdpAgentTokenClaims = z.infer<typeof PdpAgentTokenClaimsSchema>;

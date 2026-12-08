@@ -83,6 +83,9 @@ export async function runAgentsCommand(
         team_id: string | null;
         email_address: string;
         custom_email_address?: string | null;
+        external_issuer_id?: string | null;
+        external_sub?: string | null;
+        external_platform?: string | null;
       }>;
     }>("/api/org/v1/agents");
 
@@ -91,14 +94,26 @@ export async function runAgentsCommand(
     } else if (res.agents.length === 0) {
       process.stdout.write("No organization agents found.\n");
     } else {
+      const formatFederatedBadge = (a: {
+        external_issuer_id?: string | null;
+        external_sub?: string | null;
+        external_platform?: string | null;
+      }): string => {
+        if (!a.external_issuer_id && !a.external_sub && !a.external_platform) {
+          return "-";
+        }
+        const platform = a.external_platform?.trim() || "wag";
+        return a.external_sub ? `${platform} (${a.external_sub})` : platform;
+      };
       process.stdout.write(
         `${renderTable(
-          ["ID", "NAME", "STATUS", "OWNER_TYPE", "EMAIL"],
+          ["ID", "NAME", "STATUS", "OWNER_TYPE", "FEDERATED_WAG", "EMAIL"],
           res.agents.map((a) => [
             a.id,
             a.name,
             a.status,
             a.owner_type,
+            formatFederatedBadge(a),
             a.custom_email_address ?? a.email_address,
           ]),
         )}\n`,

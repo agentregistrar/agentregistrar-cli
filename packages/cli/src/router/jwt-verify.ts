@@ -1,31 +1,48 @@
-import { createHash, createPublicKey, verify, type JsonWebKey } from "node:crypto";
+import {
+  constants as cryptoConstants,
+  createHash,
+  createPublicKey,
+  verify,
+  type JsonWebKey,
+} from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { readFileSync } from "node:fs";
+import { isIP } from "node:net";
 import { z } from "zod";
+import type { VerifiedModeDSignal } from "@agentregistrar/broker-core/pdp/evaluate";
 import {
   CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS,
   GW_ACCESS_TOKEN_TYP,
+  SUPPORTED_INBOUND_WAG_ALGS,
   WAG_MAX_CLOCK_SKEW_SECONDS,
   WAG_MAX_TTL_SECONDS,
   WAG_TYP,
   isKnownSharedWagIssuer,
   normalizeWagIssuerUrl,
+  type SupportedInboundWagAlg,
 } from "@agentregistrar/shared/constants/wag";
 import {
   AgentOwnerTypeSchema,
   PdpSlugSchema,
   PdpSnapshotPayloadSchema,
+  PdpSnapshotPublicWagJwkSchema,
   type PdpSnapshotAgent,
   type PdpSnapshotPayload,
   type PdpSnapshotPublicEs256Jwk,
   type PdpSnapshotTrustedWorkloadIssuer,
 } from "@agentregistrar/shared/schemas/pdp";
 
+export type PdpSnapshotPublicWagJwk = z.infer<typeof PdpSnapshotPublicWagJwkSchema>;
+
 export const PDP_SNAPSHOT_JWT_TYP = "ar-pdp-snapshot+jwt";
 export const PDP_JWT_AUDIENCE = "agentregistrar:pdp";
 export const PDP_AGENT_TOKEN_TYP = "ar-agent+jwt";
 export const PDP_STEPUP_TOKEN_TYP = "ar-stepup+jwt";
 const CLOCK_SKEW_SECONDS = 30;
+const EXTERNAL_JWKS_REFRESH_COOLDOWN_MS = 30_000;
+const MAX_FUTURE_SNAPSHOT_SKEW_MS = 300_000;
 const FORBIDDEN_HEADER_PARAMS = ["jwk", "jku", "x5u", "x5c"] as const;
+const SUPPORTED_INBOUND_WAG_ALG_SET = new Set<string>(SUPPORTED_INBOUND_WAG_ALGS);
 const DISCOVERY_TIMEOUT_MS = 5_000;
 const DISCOVERY_MAX_BYTES = 256 * 1024;
 
@@ -79,7 +96,7 @@ const WagClaimsSchema = z
     exp: z.number().int(),
     iat: z.number().int(),
     nbf: z.number().int().optional(),
-    jti: z.string().min(1),
+    jti: z.string().min(1).max(512),
     scope: z.string().optional(),
     tenant: z.string().min(1).optional(),
     aud_tenant: z.string().min(1).optional(),
@@ -154,6 +171,8 @@ export interface VerifiedInboundWagIdentity {
   externalIss: string | null;
   externalSub: string | null;
   ephemeralAutoProvisioned: boolean;
+  /** Canonical Mode D signal passed directly into shared `evaluatePolicy({ modeDToken })`. */
+  modeDToken: VerifiedModeDSignal;
   syntheticAgent?: PdpSnapshotAgent;
 }
 
@@ -206,11 +225,114 @@ function extractPublicEs256Keys(rawKeys: readonly unknown[] | null | undefined):
   return out;
 }
 
-function decodeHardenedEs256Jwt(jwt: string): {
+function normalizeJwtTyp(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  return trimmed.startsWith("application/")
+    ? trimmed.slice("application/".length)
+    : trimmed;
+}
+
+function extractPublicWagKeys(rawKeys: readonly unknown[] | null | undefined): PdpSnapshotPublicWagJwk[] {
+  if (!Array.isArray(rawKeys)) return [];
+  const out: PdpSnapshotPublicWagJwk[] = [];
+  for (const entry of rawKeys) {
+    if (!isPlainRecord(entry)) continue;
+    if (
+      entry.d !== undefined ||
+      entry.p !== undefined ||
+      entry.q !== undefined ||
+      entry.dp !== undefined ||
+      entry.dq !== undefined ||
+      entry.qi !== undefined
+    ) {
+      throw new InboundAuthError(401, "jwks_invalid", "JWKS must not contain private key material.");
+    }
+    if (entry.use !== undefined && entry.use !== "sig") continue;
+    const base: Record<string, unknown> = {
+      ...(typeof entry.kid === "string" && entry.kid.length > 0 && entry.kid.length <= 256
+        ? { kid: entry.kid }
+        : {}),
+      ...(entry.use === "sig" ? { use: "sig" } : {}),
+    };
+    let candidate: Record<string, unknown> | null = null;
+    if (entry.kty === "EC" && (entry.crv === "P-256" || entry.crv === "P-384")) {
+      const expectedAlg = entry.crv === "P-256" ? "ES256" : "ES384";
+      if (entry.alg !== undefined && entry.alg !== expectedAlg) continue;
+      candidate = {
+        ...base,
+        kty: "EC",
+        crv: entry.crv,
+        x: entry.x,
+        y: entry.y,
+        ...(entry.alg === expectedAlg ? { alg: expectedAlg } : {}),
+      };
+    } else if (entry.kty === "RSA") {
+      if (entry.alg !== undefined && entry.alg !== "RS256" && entry.alg !== "PS256") continue;
+      candidate = {
+        ...base,
+        kty: "RSA",
+        n: entry.n,
+        e: entry.e,
+        ...(entry.alg === "RS256" || entry.alg === "PS256" ? { alg: entry.alg } : {}),
+      };
+    } else if (entry.kty === "OKP" && entry.crv === "Ed25519") {
+      if (entry.alg !== undefined && entry.alg !== "EdDSA") continue;
+      candidate = {
+        ...base,
+        kty: "OKP",
+        crv: "Ed25519",
+        x: entry.x,
+        ...(entry.alg === "EdDSA" ? { alg: "EdDSA" } : {}),
+      };
+    }
+    if (!candidate) continue;
+    const parsed = PdpSnapshotPublicWagJwkSchema.safeParse(candidate);
+    if (parsed.success) {
+      out.push(parsed.data);
+    }
+  }
+  return out;
+}
+
+function isJwkCompatibleWithAlg(
+  jwk: PdpSnapshotPublicWagJwk,
+  alg: SupportedInboundWagAlg,
+): boolean {
+  if (jwk.alg !== undefined && jwk.alg !== alg) {
+    return false;
+  }
+  switch (alg) {
+    case "ES256":
+      return jwk.kty === "EC" && jwk.crv === "P-256";
+    case "ES384":
+      return jwk.kty === "EC" && jwk.crv === "P-384";
+    case "RS256":
+    case "PS256":
+      return jwk.kty === "RSA";
+    case "EdDSA":
+      return jwk.kty === "OKP" && jwk.crv === "Ed25519";
+  }
+}
+
+function selectCompatibleWagKeys(
+  keys: readonly PdpSnapshotPublicWagJwk[],
+  kid: string | undefined,
+  alg: SupportedInboundWagAlg,
+): PdpSnapshotPublicWagJwk[] {
+  const compatible = keys.filter((k) => isJwkCompatibleWithAlg(k, alg));
+  if (kid) {
+    return compatible.filter((k) => k.kid === kid);
+  }
+  return compatible.length === 1 ? [compatible[0]!] : [];
+}
+
+function decodeHardenedWagJwt(jwt: string): {
   headerB64: string;
   payloadB64: string;
   sigB64: string;
-  header: { alg: "ES256"; typ?: string; kid?: string };
+  header: { alg: SupportedInboundWagAlg; typ?: string; normalizedTyp: string | null; kid?: string };
   payload: Record<string, unknown>;
 } {
   const parts = jwt.trim().split(".");
@@ -238,11 +360,14 @@ function decodeHardenedEs256Jwt(jwt: string): {
       );
     }
   }
-  if (rawHeader.alg !== "ES256") {
+  if (
+    typeof rawHeader.alg !== "string" ||
+    !SUPPORTED_INBOUND_WAG_ALG_SET.has(rawHeader.alg)
+  ) {
     throw new InboundAuthError(
       401,
       "jwt_alg_rejected",
-      `Unsupported JWT alg "${String(rawHeader.alg)}": only ES256 is permitted.`,
+      `Unsupported JWT alg "${String(rawHeader.alg)}": permitted algorithms are ${SUPPORTED_INBOUND_WAG_ALGS.join(", ")}.`,
     );
   }
   const typ = typeof rawHeader.typ === "string" && rawHeader.typ.length > 0 ? rawHeader.typ : undefined;
@@ -252,39 +377,68 @@ function decodeHardenedEs256Jwt(jwt: string): {
     headerB64,
     payloadB64,
     sigB64,
-    header: { alg: "ES256", ...(typ ? { typ } : {}), ...(kid ? { kid } : {}) },
+    header: {
+      alg: rawHeader.alg as SupportedInboundWagAlg,
+      ...(typ ? { typ } : {}),
+      normalizedTyp: normalizeJwtTyp(typ),
+      ...(kid ? { kid } : {}),
+    },
     payload: rawPayload,
   };
 }
 
-function verifyEs256SignatureAgainstKeys(
+function verifyWagSignatureAgainstKeys(
   headerB64: string,
   payloadB64: string,
   sigB64: string,
-  keys: readonly PdpSnapshotPublicEs256Jwk[],
+  keys: readonly PdpSnapshotPublicWagJwk[],
   kid: string | undefined,
-): boolean {
-  const candidates = kid
-    ? keys.filter((k) => k.kid === kid)
-    : keys.length === 1
-      ? [keys[0]!]
-      : [];
+  alg: SupportedInboundWagAlg,
+): { matchedKeyFound: boolean; valid: boolean } {
+  const candidates = selectCompatibleWagKeys(keys, kid, alg);
   if (candidates.length === 0) {
-    return false;
+    return { matchedKeyFound: false, valid: false };
   }
   const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, "utf8");
   const sigBuf = base64UrlDecode(sigB64);
   for (const jwk of candidates) {
     try {
       const pubKey = createPublicKey({ key: jwk as JsonWebKey, format: "jwk" });
-      if (verify("sha256", signingInput, { key: pubKey, dsaEncoding: "ieee-p1363" }, sigBuf)) {
-        return true;
+      let ok = false;
+      switch (alg) {
+        case "ES256":
+          ok = verify("sha256", signingInput, { key: pubKey, dsaEncoding: "ieee-p1363" }, sigBuf);
+          break;
+        case "ES384":
+          ok = verify("sha384", signingInput, { key: pubKey, dsaEncoding: "ieee-p1363" }, sigBuf);
+          break;
+        case "RS256":
+          ok = verify("sha256", signingInput, pubKey, sigBuf);
+          break;
+        case "PS256":
+          ok = verify(
+            "sha256",
+            signingInput,
+            {
+              key: pubKey,
+              padding: cryptoConstants.RSA_PKCS1_PSS_PADDING,
+              saltLength: 32,
+            },
+            sigBuf,
+          );
+          break;
+        case "EdDSA":
+          ok = verify(null, signingInput, pubKey, sigBuf);
+          break;
+      }
+      if (ok) {
+        return { matchedKeyFound: true, valid: true };
       }
     } catch {
       // Try next candidate key.
     }
   }
-  return false;
+  return { matchedKeyFound: true, valid: false };
 }
 
 async function readBoundedJson(response: Response): Promise<unknown> {
@@ -299,7 +453,85 @@ async function readBoundedJson(response: Response): Promise<unknown> {
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(buf)));
 }
 
-function validateHttpsJwksUri(raw: string | null | undefined): string | null {
+function isLoopbackIp(ip: string): boolean {
+  const lower = ip.toLowerCase();
+  if (lower === "::1" || lower === "0:0:0:0:0:0:0:1") return true;
+  if (lower.startsWith("::ffff:")) return isLoopbackIp(lower.slice("::ffff:".length));
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower);
+}
+
+function isBlockedIpv4(ip: string): boolean {
+  const parts = ip.split(".").map((segment) => Number(segment));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b, c] = parts as [number, number, number, number];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 169 && b === 254) return true; // link-local & cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 168) return true; // RFC1918
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isBlockedIpv6(rawIp: string): boolean {
+  const ip = rawIp.toLowerCase().split("%")[0] ?? "";
+  if (ip === "::" || ip === "::1" || ip === "0:0:0:0:0:0:0:0" || ip === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  if (ip.startsWith("::ffff:")) {
+    const mapped = ip.slice("::ffff:".length);
+    if (mapped.includes(".")) return isBlockedIpv4(mapped);
+    const hexParts = mapped.split(":");
+    if (hexParts.length === 2) {
+      const hi = Number.parseInt(hexParts[0]!, 16);
+      const lo = Number.parseInt(hexParts[1]!, 16);
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        return isBlockedIpv4(
+          `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`,
+        );
+      }
+    }
+    return true;
+  }
+  const firstWord = Number.parseInt(ip.split(":")[0] || "0", 16);
+  if (!Number.isFinite(firstWord)) return true;
+  if ((firstWord & 0xfe00) === 0xfc00) return true; // ULA
+  if ((firstWord & 0xffc0) === 0xfe80) return true; // link-local
+  if ((firstWord & 0xffc0) === 0xfec0) return true; // site-local
+  if ((firstWord & 0xff00) === 0xff00) return true; // multicast
+  if (ip.startsWith("2001:db8:") || ip.startsWith("2001:0db8:")) return true;
+  if (ip.startsWith("64:ff9b:")) return true;
+  return false;
+}
+
+function isBlockedIpAddress(ip: string, allowLocalhost: boolean): boolean {
+  if (allowLocalhost && isLoopbackIp(ip)) return false;
+  const version = isIP(ip);
+  if (version === 4) return isBlockedIpv4(ip);
+  if (version === 6) return isBlockedIpv6(ip);
+  return true;
+}
+
+function isRouterLocalhostJwksAllowed(): boolean {
+  const raw = (process.env.WAG_ALLOW_LOCALHOST ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
+/**
+ * Validates that a remote discovery/JWKS URL is HTTPS and resolves exclusively
+ * to public IP addresses (blocking loopback, RFC1918, link-local, metadata,
+ * and private IPv6 ranges unless explicit dev opt-in `allowLocalhost`).
+ */
+export async function validateSsrfSafeJwksUri(
+  raw: string | null | undefined,
+  allowLocalhost = isRouterLocalhostJwksAllowed(),
+): Promise<string | null> {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed || /\s/.test(trimmed)) return null;
@@ -309,21 +541,52 @@ function validateHttpsJwksUri(raw: string | null | undefined): string | null {
   } catch {
     return null;
   }
+  if (!parsed.hostname || parsed.username || parsed.password) {
+    return null;
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  const isLocalhostName = host === "localhost" || host === "127.0.0.1" || host === "::1";
+
+  if (parsed.protocol !== "https:") {
+    if (!(allowLocalhost && parsed.protocol === "http:" && isLocalhostName)) {
+      return null;
+    }
+  }
   if (
-    parsed.protocol !== "https:" ||
-    !parsed.hostname ||
-    parsed.username ||
-    parsed.password
+    !allowLocalhost &&
+    (host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal"))
   ) {
     return null;
   }
+
+  if (isIP(host) !== 0) {
+    return isBlockedIpAddress(host, allowLocalhost) ? null : parsed.toString();
+  }
+
+  try {
+    const records = await dnsLookup(host, { all: true, verbatim: true });
+    if (records.length === 0) return null;
+    for (const rec of records) {
+      if (isBlockedIpAddress(rec.address, allowLocalhost)) {
+        return null;
+      }
+    }
+  } catch {
+    return null;
+  }
+
   return parsed.toString();
 }
 
 async function discoverAndFetchExternalJwks(
   issuerUrl: string,
   explicitJwksUri?: string | null,
-): Promise<PdpSnapshotPublicEs256Jwk[] | null> {
+  discoveredJwksUri?: string | null,
+  allowLocalhost = isRouterLocalhostJwksAllowed(),
+): Promise<PdpSnapshotPublicWagJwk[] | null> {
   let normalizedIssuer: string;
   try {
     normalizedIssuer = normalizeWagIssuerUrl(issuerUrl);
@@ -332,15 +595,19 @@ async function discoverAndFetchExternalJwks(
   }
 
   let jwksUri: string | null = null;
-  if (explicitJwksUri !== undefined && explicitJwksUri !== null && explicitJwksUri.trim().length > 0) {
-    // Reject invalid/non-https/credential-bearing explicit jwks_uri fail-closed.
-    jwksUri = validateHttpsJwksUri(explicitJwksUri);
+  const configuredUri = explicitJwksUri?.trim() || discoveredJwksUri?.trim() || null;
+  if (configuredUri) {
+    jwksUri = await validateSsrfSafeJwksUri(configuredUri, allowLocalhost);
     if (!jwksUri) {
       return null;
     }
   }
 
   if (!jwksUri) {
+    const safeIssuer = await validateSsrfSafeJwksUri(normalizedIssuer, allowLocalhost);
+    if (!safeIssuer) {
+      return null;
+    }
     const parsed = new URL(normalizedIssuer);
     const cleanPath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
     const candidates = [
@@ -350,7 +617,9 @@ async function discoverAndFetchExternalJwks(
     ];
     for (const discoveryUrl of [...new Set(candidates)]) {
       try {
-        const resp = await fetch(discoveryUrl, {
+        const safeCandidate = await validateSsrfSafeJwksUri(discoveryUrl, allowLocalhost);
+        if (!safeCandidate) continue;
+        const resp = await fetch(safeCandidate, {
           method: "GET",
           headers: { accept: "application/json" },
           redirect: "manual",
@@ -359,12 +628,15 @@ async function discoverAndFetchExternalJwks(
         if (!resp.ok) continue;
         const doc = await readBoundedJson(resp);
         if (!isPlainRecord(doc)) continue;
-        if (doc.issuer !== normalizedIssuer) {
+        if (
+          typeof doc.issuer !== "string" ||
+          normalizeUrlNoTrailingSlash(doc.issuer) !== normalizedIssuer
+        ) {
           return null;
         }
         const validated =
           typeof doc.jwks_uri === "string"
-            ? validateHttpsJwksUri(doc.jwks_uri)
+            ? await validateSsrfSafeJwksUri(doc.jwks_uri, allowLocalhost)
             : null;
         if (validated) {
           jwksUri = validated;
@@ -381,7 +653,9 @@ async function discoverAndFetchExternalJwks(
   }
 
   try {
-    const resp = await fetch(jwksUri, {
+    const safeJwksUri = await validateSsrfSafeJwksUri(jwksUri, allowLocalhost);
+    if (!safeJwksUri) return null;
+    const resp = await fetch(safeJwksUri, {
       method: "GET",
       headers: { accept: "application/json" },
       redirect: "manual",
@@ -390,7 +664,7 @@ async function discoverAndFetchExternalJwks(
     if (!resp.ok) return null;
     const doc = await readBoundedJson(resp);
     if (!isPlainRecord(doc) || !Array.isArray(doc.keys)) return null;
-    const keys = extractPublicEs256Keys(doc.keys);
+    const keys = extractPublicWagKeys(doc.keys);
     return keys.length > 0 ? keys : null;
   } catch {
     return null;
@@ -591,6 +865,7 @@ function expandAllowedAudiences(audiences: readonly string[]): string[] {
 }
 
 export class RouterJwksVerifier {
+  private readonly expectedIssuer: string | null;
   private readonly jwksUrl: string | null;
   private readonly jwksFile: string | null;
   private readonly requestTimeoutMs: number;
@@ -598,14 +873,18 @@ export class RouterJwksVerifier {
   private lastFetchMs = 0;
   private readonly externalIssuerJwksCache = new Map<
     string,
-    { keys: PdpSnapshotPublicEs256Jwk[]; fetchedAtMs: number }
+    { keys: PdpSnapshotPublicWagJwk[]; fetchedAtMs: number }
   >();
+  private readonly externalIssuerRefreshAttemptMs = new Map<string, number>();
 
   constructor(params: {
     controlPlaneUrl?: string;
     jwksFile?: string;
     requestTimeoutMs?: number;
   }) {
+    this.expectedIssuer = params.controlPlaneUrl
+      ? params.controlPlaneUrl.replace(/\/+$/, "")
+      : null;
     this.jwksUrl = params.controlPlaneUrl
       ? params.controlPlaneUrl.replace(/\/+$/, "") + "/.well-known/jwks.json"
       : null;
@@ -657,7 +936,12 @@ export class RouterJwksVerifier {
 
   private selectCandidateKeys(keys: JwkRecord[], kid?: string): JwkRecord[] {
     const ecKeys = keys.filter(
-      (k) => k.kty === "EC" && k.crv === "P-256" && k.d === undefined,
+      (k) =>
+        k.kty === "EC" &&
+        k.crv === "P-256" &&
+        k.d === undefined &&
+        (k.alg === undefined || k.alg === "ES256") &&
+        (k.use === undefined || k.use === "sig"),
     );
     if (kid) {
       return ecKeys.filter((k) => k.kid === kid);
@@ -668,20 +952,30 @@ export class RouterJwksVerifier {
   async verifyEs256Jwt(
     jwt: string,
     expectedTyp: string,
-    options: { expectedAud?: string } = {},
+    options: { expectedAud?: string; checkIssuer?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     const parts = jwt.trim().split(".");
     if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
       throw new Error("jwt_malformed");
     }
     const [headerB64, payloadB64, sigB64] = parts;
-    let header: { alg?: unknown; typ?: unknown; kid?: unknown };
+    let header: Record<string, unknown>;
     let payload: Record<string, unknown>;
     try {
-      header = JSON.parse(base64UrlDecode(headerB64).toString("utf8"));
-      payload = JSON.parse(base64UrlDecode(payloadB64).toString("utf8"));
+      const rawH = JSON.parse(base64UrlDecode(headerB64).toString("utf8"));
+      const rawP = JSON.parse(base64UrlDecode(payloadB64).toString("utf8"));
+      if (!isPlainRecord(rawH) || !isPlainRecord(rawP)) {
+        throw new Error("jwt_decode_failed");
+      }
+      header = rawH;
+      payload = rawP;
     } catch {
       throw new Error("jwt_decode_failed");
+    }
+    for (const forbidden of FORBIDDEN_HEADER_PARAMS) {
+      if (header[forbidden] !== undefined) {
+        throw new Error("jwt_forbidden_header_param:" + forbidden);
+      }
     }
     if (header.alg !== "ES256") {
       throw new Error("jwt_unexpected_alg:" + String(header.alg));
@@ -732,17 +1026,58 @@ export class RouterJwksVerifier {
         throw new Error("jwt_audience_mismatch");
       }
     }
+    if (
+      options.checkIssuer &&
+      this.expectedIssuer !== null &&
+      typeof payload.iss === "string" &&
+      payload.iss.trim().length > 0
+    ) {
+      if (normalizeUrlNoTrailingSlash(payload.iss) !== this.expectedIssuer) {
+        throw new Error("jwt_issuer_mismatch");
+      }
+    }
     return payload;
   }
 
-  async verifySnapshotJwt(jwt: string): Promise<PdpSnapshotPayload> {
-    const payload = await this.verifyEs256Jwt(jwt, PDP_SNAPSHOT_JWT_TYP);
-    return PdpSnapshotPayloadSchema.parse(payload);
+  async verifySnapshotJwt(
+    jwt: string,
+    options: { maxStalenessSeconds?: number } = {},
+  ): Promise<PdpSnapshotPayload> {
+    const rawPayload = await this.verifyEs256Jwt(jwt, PDP_SNAPSHOT_JWT_TYP, {
+      checkIssuer: true,
+    });
+    const parsed = PdpSnapshotPayloadSchema.parse(rawPayload);
+    const nowMs = Date.now();
+    const generatedAtMs = Date.parse(parsed.generated_at);
+    if (
+      !Number.isFinite(generatedAtMs) ||
+      generatedAtMs - nowMs > MAX_FUTURE_SNAPSHOT_SKEW_MS
+    ) {
+      throw new Error("snapshot_generated_at_invalid");
+    }
+    if (typeof rawPayload.expires_at === "string") {
+      const expiresAtMs = Date.parse(rawPayload.expires_at);
+      if (!Number.isFinite(expiresAtMs) || nowMs >= expiresAtMs) {
+        throw new Error("snapshot_expired");
+      }
+    }
+    if (
+      options.maxStalenessSeconds !== undefined &&
+      rawPayload.exp === undefined &&
+      rawPayload.expires_at === undefined
+    ) {
+      const maxAgeMs = Math.max(options.maxStalenessSeconds, 300) * 1000;
+      if (nowMs - generatedAtMs > maxAgeMs) {
+        throw new Error("snapshot_generated_at_stale");
+      }
+    }
+    return parsed;
   }
 
   async verifyAgentTokenJwt(jwt: string): Promise<PdpAgentTokenClaims> {
     const payload = await this.verifyEs256Jwt(jwt, PDP_AGENT_TOKEN_TYP, {
       expectedAud: PDP_JWT_AUDIENCE,
+      checkIssuer: true,
     });
     return PdpAgentTokenClaimsSchema.parse(payload);
   }
@@ -750,20 +1085,33 @@ export class RouterJwksVerifier {
   async verifyStepupTokenJwt(jwt: string): Promise<PdpStepupTokenClaims> {
     const payload = await this.verifyEs256Jwt(jwt, PDP_STEPUP_TOKEN_TYP, {
       expectedAud: PDP_JWT_AUDIENCE,
+      checkIssuer: true,
     });
     return PdpStepupTokenClaimsSchema.parse(payload);
   }
 
   private async refreshExternalIssuerJwks(
     issuer: PdpSnapshotTrustedWorkloadIssuer,
-  ): Promise<PdpSnapshotPublicEs256Jwk[] | null> {
+  ): Promise<PdpSnapshotPublicWagJwk[] | null> {
     const now = Date.now();
-    const cached = this.externalIssuerJwksCache.get(issuer.id);
-    if (cached && now - cached.fetchedAtMs < 15_000) {
-      return cached.keys;
+    const lastAttempt = this.externalIssuerRefreshAttemptMs.get(issuer.id);
+    if (lastAttempt !== undefined && now - lastAttempt < EXTERNAL_JWKS_REFRESH_COOLDOWN_MS) {
+      return this.externalIssuerJwksCache.get(issuer.id)?.keys ?? null;
     }
-    const fetched = await discoverAndFetchExternalJwks(issuer.issuer_url, issuer.jwks_uri);
+    if (this.externalIssuerRefreshAttemptMs.size >= 500) {
+      this.externalIssuerRefreshAttemptMs.clear();
+    }
+    this.externalIssuerRefreshAttemptMs.set(issuer.id, now);
+
+    const fetched = await discoverAndFetchExternalJwks(
+      issuer.issuer_url,
+      issuer.jwks_uri,
+      issuer.discovered_jwks_uri,
+    );
     if (fetched && fetched.length > 0) {
+      if (this.externalIssuerJwksCache.size >= 200) {
+        this.externalIssuerJwksCache.clear();
+      }
       this.externalIssuerJwksCache.set(issuer.id, {
         keys: fetched,
         fetchedAtMs: now,
@@ -799,7 +1147,7 @@ export class RouterJwksVerifier {
       throw new InboundAuthError(401, "missing_bearer_token", "Missing Bearer token.");
     }
 
-    const decoded = decodeHardenedEs256Jwt(token);
+    const decoded = decodeHardenedWagJwt(token);
     const { snapshot, mode } = options;
     const rawAudiences =
       options.expectedAudience === undefined
@@ -821,8 +1169,15 @@ export class RouterJwksVerifier {
     }
     const nowSec = Math.floor(Date.now() / 1000);
 
-    // Path 1: Agent Registrar Gateway Access Token (`ar-gw-access+jwt`)
-    if (decoded.header.typ === GW_ACCESS_TOKEN_TYP) {
+    // Path 1: Agent Registrar Gateway Access Token (`ar-gw-access+jwt`, strictly ES256)
+    if (decoded.header.normalizedTyp === GW_ACCESS_TOKEN_TYP) {
+      if (decoded.header.alg !== "ES256") {
+        throw new InboundAuthError(
+          401,
+          "jwt_alg_rejected",
+          `Gateway access token requires ES256, got "${decoded.header.alg}".`,
+        );
+      }
       if (effectiveAudiences.size === 0) {
         throw new InboundAuthError(
           401,
@@ -842,28 +1197,31 @@ export class RouterJwksVerifier {
         );
       }
 
-      let sigValid = verifyEs256SignatureAgainstKeys(
+      let sigCheck = verifyWagSignatureAgainstKeys(
         decoded.headerB64,
         decoded.payloadB64,
         decoded.sigB64,
         brokerKeys,
         decoded.header.kid,
+        "ES256",
       );
-      if (!sigValid) {
+      // Only refresh Broker JWKS on `kid` miss (not on bad signature for a known key).
+      if (!sigCheck.matchedKeyFound) {
         try {
           const refreshedKeys = extractPublicEs256Keys(await this.ensureKeys(true));
-          sigValid = verifyEs256SignatureAgainstKeys(
+          sigCheck = verifyWagSignatureAgainstKeys(
             decoded.headerB64,
             decoded.payloadB64,
             decoded.sigB64,
             refreshedKeys,
             decoded.header.kid,
+            "ES256",
           );
         } catch {
-          sigValid = false;
+          sigCheck = { matchedKeyFound: false, valid: false };
         }
       }
-      if (!sigValid) {
+      if (!sigCheck.valid) {
         throw new InboundAuthError(401, "signature_invalid", "Gateway access token signature verification failed.");
       }
 
@@ -945,6 +1303,19 @@ export class RouterJwksVerifier {
         ephemeralAutoProvisioned: false,
       });
 
+      const modeDToken: VerifiedModeDSignal = {
+        present: true,
+        valid: true,
+        path: "gateway_access_token",
+        agentId: agent.id,
+        orgId: claims.org_id,
+        stewardSub,
+        scopes: tokenScopes,
+        externalIss: claims.external_iss ?? null,
+        externalSub: claims.external_sub ?? agent.external_sub ?? null,
+        aud: actualAud,
+      };
+
       return {
         tokenKind: "ar_gw_access",
         propagationMode: "mode_d_wag",
@@ -961,6 +1332,7 @@ export class RouterJwksVerifier {
         externalIss: claims.external_iss ?? null,
         externalSub: claims.external_sub ?? agent.external_sub ?? null,
         ephemeralAutoProvisioned: false,
+        modeDToken,
       };
     }
 
@@ -1038,9 +1410,12 @@ export class RouterJwksVerifier {
 
     const issuer = matchingIssuers[0]!;
 
-    // Profile-aware `typ` enforcement
+    // Profile-aware `typ` enforcement (RFC 7515 §4.1.9 normalized)
+    const normalizedClaudeTagTyps = CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS.map((t) =>
+      t === null ? null : normalizeJwtTyp(t),
+    );
     if (issuer.profile === "wag") {
-      if (decoded.header.typ !== WAG_TYP) {
+      if (decoded.header.normalizedTyp !== WAG_TYP) {
         throw new InboundAuthError(
           401,
           "jwt_typ_invalid",
@@ -1048,12 +1423,12 @@ export class RouterJwksVerifier {
         );
       }
     } else {
-      const actualTyp = decoded.header.typ ?? null;
-      if (!(CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS as readonly (string | null)[]).includes(actualTyp)) {
+      const actualTyp = decoded.header.normalizedTyp;
+      if (!normalizedClaudeTagTyps.includes(actualTyp)) {
         throw new InboundAuthError(
           401,
           "jwt_typ_invalid",
-          `JWT typ "${String(actualTyp)}" is not accepted for profile "${issuer.profile}".`,
+          `JWT typ "${String(decoded.header.typ ?? null)}" is not accepted for profile "${issuer.profile}".`,
         );
       }
     }
@@ -1068,32 +1443,36 @@ export class RouterJwksVerifier {
     }
 
     const cachedLiveJwks = this.externalIssuerJwksCache.get(issuer.id)?.keys ?? null;
-    const initialKeys = extractPublicEs256Keys(
+    const initialKeys = extractPublicWagKeys(
       cachedLiveJwks && cachedLiveJwks.length > 0
         ? cachedLiveJwks
         : issuer.cached_jwks?.keys,
     );
 
-    let sigValid = verifyEs256SignatureAgainstKeys(
+    let sigCheck = verifyWagSignatureAgainstKeys(
       decoded.headerB64,
       decoded.payloadB64,
       decoded.sigB64,
       initialKeys,
       decoded.header.kid,
+      decoded.header.alg,
     );
-    if (!sigValid && options.allowLiveJwksRefresh !== false) {
+    // Security invariant (P0-6): trigger live JWKS refresh STRICTLY on `kid` miss
+    // (NOT on invalid signature for a known key), and default `allowLiveJwksRefresh` to false.
+    if (!sigCheck.matchedKeyFound && options.allowLiveJwksRefresh === true) {
       const refreshed = await this.refreshExternalIssuerJwks(issuer);
       if (refreshed && refreshed.length > 0) {
-        sigValid = verifyEs256SignatureAgainstKeys(
+        sigCheck = verifyWagSignatureAgainstKeys(
           decoded.headerB64,
           decoded.payloadB64,
           decoded.sigB64,
           refreshed,
           decoded.header.kid,
+          decoded.header.alg,
         );
       }
     }
-    if (!sigValid) {
+    if (!sigCheck.valid) {
       throw new InboundAuthError(401, "signature_invalid", "Direct WAG signature verification failed.");
     }
 
@@ -1160,6 +1539,29 @@ export class RouterJwksVerifier {
       ) ?? null;
 
     const tokenScopes = parseScopeList(undefined, wagClaims.scope);
+    const effectiveDirectScopes = (() => {
+      const allowed = issuer.allowed_scopes.map((s) => s.trim()).filter(Boolean);
+      if (allowed.length === 0) {
+        throw new InboundAuthError(
+          403,
+          "invalid_scope",
+          "Trusted workload issuer has no allowed_scopes configured.",
+        );
+      }
+      if (wagClaims.scope === undefined) {
+        return allowed;
+      }
+      const allowedSet = new Set(allowed);
+      const intersected = tokenScopes.filter((s) => allowedSet.has(s));
+      if (intersected.length === 0) {
+        throw new InboundAuthError(
+          403,
+          "invalid_scope",
+          "WAG token scopes are not permitted by this trusted workload issuer.",
+        );
+      }
+      return intersected;
+    })();
 
     if (existingAgent) {
       if (existingAgent.org_id !== snapshot.org.id) {
@@ -1181,7 +1583,14 @@ export class RouterJwksVerifier {
           ? existingAgent.owner_human_sub
           : (existingAgent.steward_sub ??
               issuer.default_steward_sub ??
-              existingAgent.owner_human_sub);
+              "");
+      if (!stewardSub.trim()) {
+        throw new InboundAuthError(
+          403,
+          "missing_accountable_steward",
+          "Federated agent has no active accountable steward.",
+        );
+      }
       const callerSub = resolveTeamCallerSub(snapshot, existingAgent, stewardSub);
       const callerScopes = resolveWagCallerScopes({
         snapshot,
@@ -1190,6 +1599,26 @@ export class RouterJwksVerifier {
         allowedIssuerScopes: issuer.allowed_scopes,
         ephemeralAutoProvisioned: false,
       });
+
+      const modeDToken: VerifiedModeDSignal = {
+        present: true,
+        valid: true,
+        path: "direct_wag",
+        agentId: existingAgent.id,
+        orgId: snapshot.org.id,
+        trustedIssuerId: issuer.id,
+        stewardSub,
+        stewardHumanId:
+          existingAgent.owner_type === "human"
+            ? existingAgent.human_id
+            : (existingAgent.steward_human_id ?? issuer.default_steward_human_id),
+        teamId: existingAgent.team_id ?? issuer.default_team_id,
+        autoProvisionAgents: issuer.auto_provision_agents,
+        scopes: effectiveDirectScopes,
+        externalIss: wagClaims.iss,
+        externalSub: wagClaims.sub,
+        aud: actualAud,
+      };
 
       return {
         tokenKind: "direct_wag",
@@ -1207,6 +1636,7 @@ export class RouterJwksVerifier {
         externalIss: wagClaims.iss,
         externalSub: wagClaims.sub,
         ephemeralAutoProvisioned: false,
+        modeDToken,
       };
     }
 
@@ -1231,10 +1661,15 @@ export class RouterJwksVerifier {
         "Trusted workload issuer default team was not found in policy snapshot.",
       );
     }
-    const stewardSub =
-      issuer.default_steward_sub?.trim() ||
-      team.member_subs[0] ||
-      `steward:${issuer.default_steward_human_id}`;
+    // Security invariant (P1): fail closed if accountable steward is suspended/removed.
+    const stewardSub = issuer.default_steward_sub?.trim() || "";
+    if (!stewardSub) {
+      throw new InboundAuthError(
+        403,
+        "missing_accountable_steward",
+        "Trusted workload issuer has no active accountable steward (fail-closed).",
+      );
+    }
     const ephemeralAgentId = deterministicEphemeralAgentId(
       issuer.id,
       wagClaims.sub,
@@ -1247,22 +1682,21 @@ export class RouterJwksVerifier {
       ephemeralAutoProvisioned: true,
     });
 
-    const syntheticAgent: PdpSnapshotAgent = {
-      id: ephemeralAgentId,
-      slug: "wag-federated",
-      status: "active",
-      owner_type: "team",
-      human_id: issuer.default_steward_human_id,
-      owner_human_sub: stewardSub,
-      org_id: snapshot.org.id,
-      team_id: mappedTeamId,
-      steward_human_id: issuer.default_steward_human_id,
-      steward_sub: stewardSub,
-      allowed_caller_subjects: ["*"],
-      scopes: callerScopes,
-      external_issuer_id: issuer.id,
-      external_sub: wagClaims.sub,
-      external_platform: wagClaims.platform ?? issuer.profile,
+    const modeDToken: VerifiedModeDSignal = {
+      present: true,
+      valid: true,
+      path: "direct_wag",
+      agentId: null,
+      orgId: snapshot.org.id,
+      trustedIssuerId: issuer.id,
+      stewardSub,
+      stewardHumanId: issuer.default_steward_human_id,
+      teamId: mappedTeamId,
+      autoProvisionAgents: true,
+      scopes: effectiveDirectScopes,
+      externalIss: wagClaims.iss,
+      externalSub: wagClaims.sub,
+      aud: actualAud,
     };
 
     return {
@@ -1278,7 +1712,7 @@ export class RouterJwksVerifier {
       externalIss: wagClaims.iss,
       externalSub: wagClaims.sub,
       ephemeralAutoProvisioned: true,
-      syntheticAgent,
+      modeDToken,
     };
   }
 }

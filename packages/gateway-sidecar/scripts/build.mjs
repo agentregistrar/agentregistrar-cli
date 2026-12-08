@@ -66,6 +66,9 @@ export declare const GW_ACCESS_TOKEN_TYP = "ar-gw-access+jwt";
 export declare const WAG_MAX_TTL_SECONDS = 900;
 export declare const WAG_MAX_CLOCK_SKEW_SECONDS = 60;
 export declare const CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS: readonly (string | null)[];
+export declare const SUPPORTED_INBOUND_WAG_ALGS: readonly ["ES256", "ES384", "RS256", "PS256", "EdDSA"];
+export type SupportedInboundWagAlg = (typeof SUPPORTED_INBOUND_WAG_ALGS)[number];
+export declare function isKnownSharedWagIssuer(issuerUrl: string): boolean;
 
 export type PdpAccessMode = "read" | "write";
 export type PdpEffectiveAccessMode = "none" | "read" | "write";
@@ -206,13 +209,48 @@ export interface PdpSnapshotPublicEs256Jwk {
   use?: "sig";
 }
 
+export interface PdpSnapshotPublicEc384Jwk {
+  kty: "EC";
+  crv: "P-384";
+  x: string;
+  y: string;
+  kid?: string;
+  alg?: "ES384";
+  use?: "sig";
+}
+
+export interface PdpSnapshotPublicRsaJwk {
+  kty: "RSA";
+  n: string;
+  e: string;
+  kid?: string;
+  alg?: "RS256" | "PS256";
+  use?: "sig";
+}
+
+export interface PdpSnapshotPublicOkpJwk {
+  kty: "OKP";
+  crv: "Ed25519";
+  x: string;
+  kid?: string;
+  alg?: "EdDSA";
+  use?: "sig";
+}
+
+export type PdpSnapshotPublicWagJwk =
+  | PdpSnapshotPublicEs256Jwk
+  | PdpSnapshotPublicEc384Jwk
+  | PdpSnapshotPublicRsaJwk
+  | PdpSnapshotPublicOkpJwk;
+
 export interface PdpSnapshotTrustedWorkloadIssuer {
   id: string;
   label: string;
   profile: WorkloadIssuerProfile;
   issuer_url: string;
   jwks_uri?: string | null;
-  cached_jwks?: { keys: PdpSnapshotPublicEs256Jwk[] } | null;
+  discovered_jwks_uri?: string | null;
+  cached_jwks?: { keys: PdpSnapshotPublicWagJwk[] } | null;
   cached_jwks_fetched_at?: string | null;
   tenant_claim_name?: string | null;
   tenant_claim_value?: string | null;
@@ -222,6 +260,9 @@ export interface PdpSnapshotTrustedWorkloadIssuer {
   default_steward_human_id: string;
   default_steward_sub?: string | null;
   allowed_scopes: string[];
+  allow_outbound_wag?: boolean;
+  allowed_outbound_audiences?: string[];
+  allowed_outbound_scopes?: string[];
   auto_provision_agents: boolean;
   claim_team_map?: Record<string, string>;
 }
@@ -424,22 +465,31 @@ export declare const PdpRateLimitsSchema: z.ZodType<PdpRateLimits>;
 export declare const PdpSignedSnapshotEnvelopeSchema: z.ZodType<PdpSignedSnapshotEnvelope>;
 export declare const PdpSlugSchema: z.ZodType<string>;
 export declare const PdpSnapshotAgentSchema: z.ZodType<PdpSnapshotAgent>;
+export declare const PdpSnapshotGatewayResourceSchema: z.ZodType<PdpSnapshotGatewayResource>;
 export declare const PdpSnapshotOrgSchema: z.ZodType<PdpSnapshotOrg>;
 export declare const PdpSnapshotPayloadSchema: z.ZodType<PdpSnapshotPayload>;
 export declare const PdpSnapshotPolicyRuleSchema: z.ZodType<PdpSnapshotPolicyRule>;
+export declare const PdpSnapshotPublicEc384JwkSchema: z.ZodType<PdpSnapshotPublicEc384Jwk>;
+export declare const PdpSnapshotPublicEs256JwkSchema: z.ZodType<PdpSnapshotPublicEs256Jwk>;
+export declare const PdpSnapshotPublicOkpJwkSchema: z.ZodType<PdpSnapshotPublicOkpJwk>;
+export declare const PdpSnapshotPublicRsaJwkSchema: z.ZodType<PdpSnapshotPublicRsaJwk>;
+export declare const PdpSnapshotPublicWagJwkSchema: z.ZodType<PdpSnapshotPublicWagJwk>;
 export declare const PdpSnapshotTargetSchema: z.ZodType<PdpSnapshotTarget>;
 export declare const PdpSnapshotTargetToolSchema: z.ZodType<PdpSnapshotTargetTool>;
 export declare const PdpSnapshotTeamSchema: z.ZodType<PdpSnapshotTeam>;
+export declare const PdpSnapshotTrustedWorkloadIssuerSchema: z.ZodType<PdpSnapshotTrustedWorkloadIssuer>;
 export declare const PdpSqlInspectionResultSchema: z.ZodType<PdpSqlInspectionResult>;
 export declare const PdpSqlPolicySchema: z.ZodType<PdpSqlPolicy>;
 export declare const PdpStepupContextSchema: z.ZodType<PdpStepupContext>;
 export declare const PolicyRuleScopeTypeSchema: z.ZodType<PolicyRuleScopeType>;
 export declare const PropagationModeSchema: z.ZodType<PropagationMode>;
+export declare const SidecarEvaluateRequestSchema: z.ZodType<PdpEvaluateRequest>;
 export declare const SqlDialectSchema: z.ZodType<SqlDialect>;
 export declare const SqlInspectionClassSchema: z.ZodType<SqlInspectionClass>;
 export declare const SqlStatementClassSchema: z.ZodType<SqlStatementClass>;
 export declare const StepupArgsHashSchema: z.ZodType<StepupArgsHash>;
 export declare const ToolCapabilityKindSchema: z.ZodType<ToolCapabilityKind>;
+export declare const WorkloadIssuerProfileSchema: z.ZodType<WorkloadIssuerProfile>;
 export declare const LegacyEvaluateRequestSchema: z.ZodType<LegacyEvaluateRequest>;
 export declare const PdpAgentTokenClaimsSchema: z.ZodType<PdpAgentTokenClaims>;
 export declare const PdpStepupTokenClaimsSchema: z.ZodType<PdpStepupTokenClaims>;
@@ -467,6 +517,9 @@ export interface SidecarConfig {
   auditQueueMaxSize: number;
   sidecarInstanceId: string;
   defaultMcpTarget: string;
+  gatewayResourceUri: string | null;
+  allowLiveWagJwksRefresh: boolean;
+  wagAllowLocalhost: boolean;
 }
 
 export declare function loadConfig(env?: NodeJS.ProcessEnv): SidecarConfig;

@@ -109,7 +109,7 @@ async function fetchJsonWithTimeout(
       method: "GET",
       headers: {
         accept: "application/json",
-        "user-agent": "agentregistrar-cli/0.4.0",
+        "user-agent": "agentregistrar-cli/0.4.1",
       },
       redirect: "follow",
       signal: AbortSignal.timeout(timeoutMs),
@@ -235,7 +235,7 @@ export async function probeHttpMcpServer(params: {
         capabilities: {},
         clientInfo: {
           name: "agentregistrar-score-probe",
-          version: "0.4.0",
+          version: "0.4.1",
         },
       },
     });
@@ -245,7 +245,7 @@ export async function probeHttpMcpServer(params: {
       headers: {
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
-        "user-agent": "agentregistrar-cli/0.4.0",
+        "user-agent": "agentregistrar-cli/0.4.1",
       },
       body: initBody,
       redirect: "follow",
@@ -262,7 +262,7 @@ export async function probeHttpMcpServer(params: {
         method: "GET",
         headers: {
           accept: "text/event-stream, application/json",
-          "user-agent": "agentregistrar-cli/0.4.0",
+          "user-agent": "agentregistrar-cli/0.4.1",
         },
         redirect: "follow",
         signal: AbortSignal.timeout(probeTimeoutMs),
@@ -296,7 +296,7 @@ export async function probeHttpMcpServer(params: {
         const callHeaders: Record<string, string> = {
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
-          "user-agent": "agentregistrar-cli/0.4.0",
+          "user-agent": "agentregistrar-cli/0.4.1",
         };
         if (sessionId) {
           callHeaders["mcp-session-id"] = sessionId;
@@ -443,7 +443,7 @@ async function probeStdioUnauthenticatedListing(params: {
   }
 
   const client = new Client(
-    { name: "agentregistrar-score-probe", version: "0.4.0" },
+    { name: "agentregistrar-score-probe", version: "0.4.1" },
     { capabilities: {} },
   );
   installUpstreamSamplingGuard(client, { targetSlug: "score-probe" });

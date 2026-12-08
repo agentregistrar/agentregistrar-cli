@@ -618,7 +618,7 @@ function evaluateTargetPermissions(params: {
   const includeMonitor = params.includeMonitor ?? true;
 
   // Layer 1: caller scopes (`<target>:write` > `<target>:read` > `none`),
-  // intersected with verified Mode D WAG / gateway token scopes when present.
+  // intersected with verified Mode D WAG / gateway token scopes and agent target scopes when present.
   let callerAccess: PdpEffectiveAccessMode = "none";
   if (callerScopeSet.has(`${targetSlug}:write`)) {
     callerAccess = "write";
@@ -629,18 +629,58 @@ function evaluateTargetPermissions(params: {
   if (params.modeDScopes) {
     const modeDScopeSet = normalizeScopes(params.modeDScopes);
     let modeDAccess: PdpEffectiveAccessMode = "none";
-    if (
-      modeDScopeSet.has(`${targetSlug}:write`) ||
+    if (modeDScopeSet.has(`${targetSlug}:write`)) {
+      modeDAccess = "write";
+    } else if (modeDScopeSet.has(`${targetSlug}:read`)) {
+      modeDAccess = "read";
+    } else if (
       modeDScopeSet.has("mcp:tools") ||
       modeDScopeSet.has("mcp:tools:write")
     ) {
       modeDAccess = "write";
-    } else if (
-      modeDScopeSet.has(`${targetSlug}:read`) ||
-      modeDScopeSet.has("mcp:tools:read")
-    ) {
+    } else if (modeDScopeSet.has("mcp:tools:read")) {
       modeDAccess = "read";
     }
+
+    // Intersect with agent.scopes whenever the agent explicitly specifies MCP/target scopes.
+    const NON_TARGET_AGENT_SCOPES = new Set([
+      "tos:accept",
+      "signup:free_tier",
+      "inbox:read",
+      "inbox:send",
+      "inbox:reply",
+      "inbox:draft",
+      "org:read",
+      "org:write",
+      "gateways:read",
+      "gateways:write",
+      "agents:read",
+      "agents:write",
+      "wag:write",
+      "attest",
+      "wag",
+    ]);
+    const agentTargetScopes = normalizeScopes(agent.scopes ?? []);
+    for (const nonTarget of NON_TARGET_AGENT_SCOPES) {
+      agentTargetScopes.delete(nonTarget);
+    }
+    if (agentTargetScopes.size > 0) {
+      let agentScopeAccess: PdpEffectiveAccessMode = "none";
+      if (agentTargetScopes.has(`${targetSlug}:write`)) {
+        agentScopeAccess = "write";
+      } else if (agentTargetScopes.has(`${targetSlug}:read`)) {
+        agentScopeAccess = "read";
+      } else if (
+        agentTargetScopes.has("mcp:tools") ||
+        agentTargetScopes.has("mcp:tools:write")
+      ) {
+        agentScopeAccess = "write";
+      } else if (agentTargetScopes.has("mcp:tools:read")) {
+        agentScopeAccess = "read";
+      }
+      modeDAccess = minAccessMode(modeDAccess, agentScopeAccess);
+    }
+
     callerAccess = params.hasExplicitCallerScopes
       ? minAccessMode(callerAccess, modeDAccess)
       : modeDAccess;

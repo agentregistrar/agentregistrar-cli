@@ -381,6 +381,47 @@ export const PdpSnapshotPublicEs256JwkSchema = z
   })
   .strict();
 
+export const PdpSnapshotPublicEc384JwkSchema = z
+  .object({
+    kty: z.literal("EC"),
+    crv: z.literal("P-384"),
+    x: z.string().min(1),
+    y: z.string().min(1),
+    kid: z.string().min(1).max(256).optional(),
+    alg: z.literal("ES384").optional(),
+    use: z.literal("sig").optional(),
+  })
+  .strict();
+
+export const PdpSnapshotPublicRsaJwkSchema = z
+  .object({
+    kty: z.literal("RSA"),
+    n: z.string().min(1),
+    e: z.string().min(1),
+    kid: z.string().min(1).max(256).optional(),
+    alg: z.enum(["RS256", "PS256"]).optional(),
+    use: z.literal("sig").optional(),
+  })
+  .strict();
+
+export const PdpSnapshotPublicOkpJwkSchema = z
+  .object({
+    kty: z.literal("OKP"),
+    crv: z.literal("Ed25519"),
+    x: z.string().min(1),
+    kid: z.string().min(1).max(256).optional(),
+    alg: z.literal("EdDSA").optional(),
+    use: z.literal("sig").optional(),
+  })
+  .strict();
+
+export const PdpSnapshotPublicWagJwkSchema = z.union([
+  PdpSnapshotPublicEs256JwkSchema,
+  PdpSnapshotPublicEc384JwkSchema,
+  PdpSnapshotPublicRsaJwkSchema,
+  PdpSnapshotPublicOkpJwkSchema,
+]);
+
 export const PdpSnapshotTrustedWorkloadIssuerSchema = z
   .object({
     id: z.string().uuid(),
@@ -388,9 +429,10 @@ export const PdpSnapshotTrustedWorkloadIssuerSchema = z
     profile: WorkloadIssuerProfileSchema,
     issuer_url: z.string().url().max(2048),
     jwks_uri: z.string().url().max(2048).nullable().optional(),
+    discovered_jwks_uri: z.string().url().max(2048).nullable().optional(),
     cached_jwks: z
       .object({
-        keys: z.array(PdpSnapshotPublicEs256JwkSchema),
+        keys: z.array(PdpSnapshotPublicWagJwkSchema),
       })
       .strict()
       .nullable()
@@ -408,6 +450,9 @@ export const PdpSnapshotTrustedWorkloadIssuerSchema = z
     default_steward_human_id: z.string().uuid(),
     default_steward_sub: BoundedSubjectSchema.nullable().optional(),
     allowed_scopes: z.array(BoundedIdentifierSchema),
+    allow_outbound_wag: z.boolean().optional(),
+    allowed_outbound_audiences: z.array(z.string().url().max(2048)).optional(),
+    allowed_outbound_scopes: z.array(BoundedIdentifierSchema).optional(),
     auto_provision_agents: z.boolean(),
     claim_team_map: z.record(z.string(), z.string().uuid()).optional(),
   })
@@ -695,7 +740,8 @@ function normalizeOptionalHttpsUrl(
     });
     return z.NEVER;
   }
-  return trimmed.replace(/\/+$/, "");
+  const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${normalizedPath}${parsed.search}`;
 }
 
 function normalizeOptionalResourceUri(
@@ -743,7 +789,8 @@ function normalizeOptionalResourceUri(
     });
     return z.NEVER;
   }
-  return trimmed.replace(/\/+$/, "");
+  const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${normalizedPath}${parsed.search}`;
 }
 
 export const CreateGatewayConnectionInputSchema = z
@@ -1056,6 +1103,9 @@ export type PdpSnapshotTeam = z.infer<typeof PdpSnapshotTeamSchema>;
 export type PdpSnapshotAgent = z.infer<typeof PdpSnapshotAgentSchema>;
 export type PdpSnapshotPublicEs256Jwk = z.infer<
   typeof PdpSnapshotPublicEs256JwkSchema
+>;
+export type PdpSnapshotPublicWagJwk = z.infer<
+  typeof PdpSnapshotPublicWagJwkSchema
 >;
 export type PdpSnapshotTrustedWorkloadIssuer = z.infer<
   typeof PdpSnapshotTrustedWorkloadIssuerSchema

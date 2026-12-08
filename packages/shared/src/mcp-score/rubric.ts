@@ -2068,6 +2068,7 @@ export function scoreMcpServer(input: McpScoreInput): McpScoreReport {
       supportsPkceS256: http.supportsPkceS256,
       supportsDcr: http.supportsDcr,
       supportsCimd: http.supportsCimd,
+      ...(http.supportsWag !== undefined ? { supportsWag: http.supportsWag } : {}),
       latencyMs: http.introspectLatencyMs,
     };
 
@@ -2172,6 +2173,14 @@ export function scoreMcpServer(input: McpScoreInput): McpScoreReport {
         effectiveWriteCount === 0
           ? "Not applicable for public read-only server with 0 write tools (full credit)."
           : "Not applicable for public read-only server (only benign feedback submission exposed unauthenticated; full credit).";
+    } else if (http.supportsWag) {
+      flowPts = 5;
+      flowSeverity = "pass";
+      const supported: string[] = ["WAG (jwt-bearer)"];
+      if (http.supportsPkceS256) supported.push("PKCE S256");
+      if (http.supportsDcr) supported.push("DCR");
+      if (http.supportsCimd) supported.push("SEP-991 CIMD");
+      flowSummary = `Authorization server supports modern headless MCP Workload Authorization Grant (${supported.join(" + ")}).`;
     } else {
       const pkcePts = http.supportsPkceS256 ? 3 : 0;
       const regPts = http.supportsDcr || http.supportsCimd ? 2 : 0;

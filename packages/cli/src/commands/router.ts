@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -70,6 +70,8 @@ function printRouterHelp(): void {
     "  --listen <host:port>       Bind address and port for HTTP mode (e.g. 0.0.0.0:4310)",
     "  --inbound-auth <mode>      Inbound HTTP MCP auth: none | wag | ar-as (default: none)",
     "  --public-url <url>         Public HTTPS/HTTP resource URL for RFC 9728 metadata and aud checks",
+    "  --allow-live-jwks-refresh  Allow SSRF-protected live JWKS refresh on kid miss (default: off)",
+    "  --allow-unsigned-snapshot  Allow raw unsigned JSON with --offline-snapshot (default: off)",
     "  --targets <csv>            Comma-separated subset of target slugs from targets.json",
     "  --target <slug>            Single target slug (unprefixed tool names)",
     "  --caller <sub_or_email>    Caller subject override (default: AR_CALLER_SUB or agent owner)",
@@ -112,26 +114,94 @@ function parseListenAddress(portOpt?: string, listenOpt?: string): { host: strin
   return null;
 }
 
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  const digestA = createHash("sha256").update(a, "utf8").digest();
+  const digestB = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(digestA, digestB);
+}
+
+function isLoopbackAddress(remoteAddress: string | undefined): boolean {
+  if (!remoteAddress) return false;
+  const normalized = remoteAddress.trim().toLowerCase();
+  return (
+    normalized === "127.0.0.1" ||
+    normalized === "::1" ||
+    normalized === "::ffff:127.0.0.1"
+  );
+}
+
+function isLoopbackBindHost(host: string): boolean {
+  const lower = host.trim().toLowerCase();
+  return lower === "127.0.0.1" || lower === "::1" || lower === "localhost";
+}
+
+function authorizeAdminEndpoint(
+  req: IncomingMessage,
+  opts: {
+    bindHost: string;
+    adminKeys: readonly string[];
+  },
+): { allowed: true } | { allowed: false; status: 401 | 403; error: string; message: string } {
+  const headerKey =
+    typeof req.headers["x-ar-gateway-key"] === "string"
+      ? req.headers["x-ar-gateway-key"].trim()
+      : typeof req.headers["x-ar-router-key"] === "string"
+        ? req.headers["x-ar-router-key"].trim()
+        : "";
+  const bearerKey = extractBearerToken(req.headers.authorization) ?? "";
+  const presented = headerKey || bearerKey;
+
+  if (presented && opts.adminKeys.length > 0) {
+    for (const validKey of opts.adminKeys) {
+      if (validKey && timingSafeEqualStrings(presented, validKey)) {
+        return { allowed: true };
+      }
+    }
+    return {
+      allowed: false,
+      status: 401,
+      error: "unauthorized",
+      message: "Invalid router admin/gateway credential.",
+    };
+  }
+
+  if (isLoopbackBindHost(opts.bindHost) && isLoopbackAddress(req.socket.remoteAddress)) {
+    return { allowed: true };
+  }
+
+  return {
+    allowed: false,
+    status: opts.adminKeys.length > 0 ? 401 : 403,
+    error: opts.adminKeys.length > 0 ? "unauthorized" : "forbidden",
+    message:
+      opts.adminKeys.length > 0
+        ? "Router admin endpoint requires X-Ar-Gateway-Key / Authorization: Bearer credential."
+        : "Router admin endpoint is restricted to loopback listeners unless AR_ROUTER_ADMIN_KEY or AR_GATEWAY_KEY is configured.",
+  };
+}
+
 function createMcpServerForContext(
   engine: VirtualMcpRouterEngine,
   ctx: {
     agentId?: string;
     targetSlug?: string;
     prefixTools?: boolean;
-    agentToken?: string | null;
-    stepupToken?: string | null;
+    isHttpMode?: boolean;
   },
 ): Server {
   const server = new Server(
-    { name: "agentregistrar-router", version: "0.4.0" },
+    { name: "agentregistrar-router", version: "0.4.1" },
     { capabilities: { tools: {}, resources: {}, prompts: {} } },
   );
 
+  // Security invariant (P2): in HTTP mode, read per-request headers (`X-Agent-Token`,
+  // `X-Stepup-Token`, verified `inboundIdentity`) strictly from AsyncLocalStorage —
+  // never capture them on the MCP session context across subsequent requests.
   const getEffectiveTokens = () => {
     const reqCtx = httpRequestContext.getStore();
     return {
-      agentToken: reqCtx?.agentToken ?? ctx.agentToken ?? null,
-      stepupToken: reqCtx?.stepupToken ?? ctx.stepupToken ?? null,
+      agentToken: reqCtx?.agentToken ?? null,
+      stepupToken: reqCtx?.stepupToken ?? null,
       inboundIdentity: reqCtx?.inboundIdentity ?? null,
     };
   };
@@ -182,43 +252,63 @@ function createMcpServerForContext(
   });
 
   server.setRequestHandler(ListResourcesRequestSchema, async (request) => {
+    const { agentToken, inboundIdentity } = getEffectiveTokens();
     const res = await engine.listResources({
       targetSlug: ctx.targetSlug,
       cursor: request.params?.cursor,
+      agentId: inboundIdentity?.agentId ?? ctx.agentId,
+      agentToken,
+      inboundIdentity,
     });
     return res as any;
   });
 
   server.setRequestHandler(ListResourceTemplatesRequestSchema, async (request) => {
+    const { agentToken, inboundIdentity } = getEffectiveTokens();
     const res = await engine.listResourceTemplates({
       targetSlug: ctx.targetSlug,
       cursor: request.params?.cursor,
+      agentId: inboundIdentity?.agentId ?? ctx.agentId,
+      agentToken,
+      inboundIdentity,
     });
     return res as any;
   });
 
   server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    const { agentToken, inboundIdentity } = getEffectiveTokens();
     const res = await engine.readResource({
       uri: request.params.uri,
       targetSlug: ctx.targetSlug,
+      agentId: inboundIdentity?.agentId ?? ctx.agentId,
+      agentToken,
+      inboundIdentity,
     });
     return res as any;
   });
 
   server.setRequestHandler(ListPromptsRequestSchema, async (request) => {
+    const { agentToken, inboundIdentity } = getEffectiveTokens();
     const res = await engine.listPrompts({
       targetSlug: ctx.targetSlug,
       prefixPrompts: ctx.prefixTools,
       cursor: request.params?.cursor,
+      agentId: inboundIdentity?.agentId ?? ctx.agentId,
+      agentToken,
+      inboundIdentity,
     });
     return res as any;
   });
 
   server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+    const { agentToken, inboundIdentity } = getEffectiveTokens();
     const res = await engine.getPrompt({
       name: request.params.name,
       arguments: request.params.arguments,
       targetSlug: ctx.targetSlug,
+      agentId: inboundIdentity?.agentId ?? ctx.agentId,
+      agentToken,
+      inboundIdentity,
     });
     return res as any;
   });
@@ -324,6 +414,8 @@ export async function runRouterCommand(
       listen: { type: "string" },
       "inbound-auth": { type: "string", default: "none" },
       "public-url": { type: "string" },
+      "allow-live-jwks-refresh": { type: "boolean", default: false },
+      "allow-unsigned-snapshot": { type: "boolean", default: false },
       targets: { type: "string" },
       target: { type: "string" },
       caller: { type: "string" },
@@ -415,6 +507,15 @@ export async function runRouterCommand(
     parsed.values.local ||
     (!offlineSnapshot && !settings.gatewayKey && !oauthSession && localPolicy !== null);
 
+  if (inboundAuthMode !== "none" && isLocalZeroAccount && !offlineSnapshot) {
+    throw new CliError(
+      EXIT_AUTH,
+      "inbound_auth_requires_control_plane",
+      `--inbound-auth ${inboundAuthMode} requires AR_GATEWAY_KEY (or --offline-snapshot) to sync trusted workload issuers and org policy.`,
+      "Set AR_GATEWAY_KEY=ar_gw_... (or run 'agentregistrar auth configure --gateway-key ar_gw_...') and retry.",
+    );
+  }
+
   if (!isLocalZeroAccount && !offlineSnapshot && !settings.gatewayKey && !oauthSession) {
     throw new CliError(
       EXIT_AUTH,
@@ -424,10 +525,13 @@ export async function runRouterCommand(
     );
   }
 
-  const agentId =
+  const explicitAgentId =
     parsed.values.agent?.trim() ||
     settings.defaultAgentId ||
     localPolicy?.agentId ||
+    undefined;
+  const agentId =
+    explicitAgentId ||
     (isLocalZeroAccount
       ? "agt_local"
       : inboundAuthMode !== "none"
@@ -511,10 +615,18 @@ export async function runRouterCommand(
       })
     : undefined;
 
+  const allowLiveJwksRefresh =
+    parsed.values["allow-live-jwks-refresh"] ||
+    ["1", "true", "yes"].includes(
+      (process.env.ALLOW_LIVE_WAG_JWKS_REFRESH ?? "").trim().toLowerCase(),
+    );
+  const allowUnsignedSnapshot = parsed.values["allow-unsigned-snapshot"];
+
   const snapshotManager = new RouterSnapshotManager({
     controlPlaneUrl: isLocalZeroAccount ? undefined : settings.apiUrl,
     gatewayKey: isLocalZeroAccount ? undefined : settings.gatewayKey,
     offlineSnapshotPath: isLocalZeroAccount ? undefined : offlineSnapshot,
+    allowUnsignedSnapshot,
     staticSnapshot: staticLocalSnapshot,
     localPolicyOverlay: !isLocalZeroAccount ? localPolicy : null,
     modeOverride: effectiveMode,
@@ -551,7 +663,8 @@ export async function runRouterCommand(
       apiUrl: settings.apiUrl,
       profile: globals.profile,
       gatewayKey: settings.gatewayKey,
-      agentId,
+      // Never pass synthetic `agt_inbound_wag` as a static outbound WAG identity (P0-9).
+      agentId: explicitAgentId,
     },
     onSamplingBlocked: () => {
       circuitBreaker.recordOutcome(agentId, {
@@ -617,6 +730,12 @@ export async function runRouterCommand(
     const serveProtectedResourceMetadata =
       Boolean(publicUrl) || inboundAuthMode !== "none";
 
+    const routerAdminKeys = [
+      process.env.AR_ROUTER_ADMIN_KEY?.trim() ?? "",
+      process.env.SIDECAR_INVALIDATE_HMAC_SECRET?.trim() ?? "",
+      settings.gatewayKey?.trim() ?? "",
+    ].filter(Boolean);
+
     const sessions = new Map<
       string,
       {
@@ -664,6 +783,17 @@ export async function runRouterCommand(
         return;
       }
       if (req.method === "GET" && url.pathname === "/_router/status") {
+        const authCheck = authorizeAdminEndpoint(req, {
+          bindHost: listenAddr.host,
+          adminKeys: routerAdminKeys,
+        });
+        if (!authCheck.allowed) {
+          sendJson(res, authCheck.status, {
+            error: authCheck.error,
+            message: authCheck.message,
+          });
+          return;
+        }
         sendJson(res, 200, {
           snapshot: snapshotManager.getStatus(),
           local_mode: isLocalZeroAccount,
@@ -678,6 +808,17 @@ export async function runRouterCommand(
         return;
       }
       if (req.method === "POST" && url.pathname === "/_router/invalidate") {
+        const authCheck = authorizeAdminEndpoint(req, {
+          bindHost: listenAddr.host,
+          adminKeys: routerAdminKeys,
+        });
+        if (!authCheck.allowed) {
+          sendJson(res, authCheck.status, {
+            error: authCheck.error,
+            message: authCheck.message,
+          });
+          return;
+        }
         const inv = await snapshotManager.invalidate();
         circuitBreaker.reset();
         sendJson(res, inv.ok ? 200 : 503, { invalidated: true, ...inv });
@@ -729,7 +870,7 @@ export async function runRouterCommand(
               brokerIssuer: brokerBaseUrl,
               expectedAudience: publicUrl,
               fallbackDirectAudience: effectiveResourceUrl,
-              allowLiveJwksRefresh: !isLocalZeroAccount && !offlineSnapshot,
+              allowLiveJwksRefresh,
             },
           );
         } catch (err) {
@@ -817,8 +958,7 @@ export async function runRouterCommand(
             agentId: inboundIdentity?.agentId ?? route.agentId ?? agentId,
             targetSlug: route.targetSlug ?? singleTarget,
             prefixTools: route.prefixTools,
-            agentToken,
-            stepupToken,
+            isHttpMode: true,
           });
           transport.onclose = () => {
             if (transport.sessionId) sessions.delete(transport.sessionId);

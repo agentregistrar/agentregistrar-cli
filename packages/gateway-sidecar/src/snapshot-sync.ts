@@ -21,13 +21,15 @@ import {
   PdpStepupTokenClaimsSchema,
   type PdpAgentTokenClaims,
   type PdpSnapshotPayload,
-  type PdpSnapshotPublicEs256Jwk,
+  type PdpSnapshotPublicWagJwk,
   type PdpStepupTokenClaims,
 } from "./contracts.js";
 import { verifySidecarModeDToken } from "./mode-d.js";
 
 const JWKS_KEY_REFRESH_COOLDOWN_MS = 10_000;
+const EXTERNAL_ISSUER_REFRESH_COOLDOWN_MS = 30_000;
 const MAX_FUTURE_CLOCK_SKEW_MS = 300_000;
+const FORBIDDEN_HEADER_PARAMS = ["jwk", "jku", "x5u", "x5c"] as const;
 
 const JwksResponseSchema = z.object({
   keys: z.array(z.record(z.string(), z.unknown())),
@@ -61,7 +63,7 @@ interface CachedJwks {
 }
 
 interface CachedExternalIssuerJwks {
-  keys: PdpSnapshotPublicEs256Jwk[];
+  keys: PdpSnapshotPublicWagJwk[];
   fetchedAtMs: number;
 }
 
@@ -203,6 +205,12 @@ export class JwksVerifier {
     if (header.typ !== expectedTyp) {
       throw new Error(`jwt_unexpected_typ:${String(header.typ)}`);
     }
+    const rawHeader = header as Record<string, unknown>;
+    for (const forbidden of FORBIDDEN_HEADER_PARAMS) {
+      if (rawHeader[forbidden] !== undefined) {
+        throw new Error(`jwt_forbidden_header_param:${forbidden}`);
+      }
+    }
 
     const jwks = await this.getJwksForKid(
       typeof header.kid === "string" ? header.kid : undefined,
@@ -240,6 +248,20 @@ export class JwksVerifier {
     const generatedAtMs = Date.parse(payload.generated_at);
 
     if (
+      this.config.tokenIssuer !== null &&
+      typeof payload.iss === "string" &&
+      payload.iss.trim().length > 0
+    ) {
+      const normalizedActual = payload.iss.trim().replace(/\/+$/, "");
+      const normalizedExpected = this.config.tokenIssuer
+        .trim()
+        .replace(/\/+$/, "");
+      if (normalizedActual !== normalizedExpected) {
+        throw new Error("snapshot_issuer_mismatch");
+      }
+    }
+
+    if (
       !Number.isFinite(generatedAtMs) ||
       generatedAtMs - nowMs > MAX_FUTURE_CLOCK_SKEW_MS
     ) {
@@ -247,6 +269,18 @@ export class JwksVerifier {
     }
     if (isSnapshotExpired(payload, nowMs)) {
       throw new Error("snapshot_expired");
+    }
+    // Prevent replay of arbitrarily old signed snapshots when `exp`/`expires_at` is omitted.
+    if (payload.exp === undefined && payload.expires_at === undefined) {
+      const maxAgeMs =
+        Math.max(
+          this.config.maxStalenessSeconds,
+          payload.max_staleness_seconds ?? 300,
+          300,
+        ) * 1000;
+      if (nowMs - generatedAtMs > maxAgeMs) {
+        throw new Error("snapshot_generated_at_stale");
+      }
     }
 
     return payload;
@@ -335,13 +369,6 @@ export class JwksVerifier {
     gatewayResourceUri?: string | null;
   }): Promise<VerifiedModeDSignal | null> {
     const brokerIssuer = this.config.tokenIssuer ?? this.config.controlPlaneUrl;
-    const configuredResourceUri =
-      params.gatewayResourceUri?.trim() ||
-      process.env.GATEWAY_RESOURCE_URI?.trim() ||
-      null;
-    const allowLiveRefresh =
-      (process.env.ALLOW_LIVE_WAG_JWKS_REFRESH ?? "").trim().toLowerCase() ===
-      "true";
     const ttlMs = this.config.jwksCacheTtlSeconds * 1000;
 
     return verifySidecarModeDToken({
@@ -350,10 +377,12 @@ export class JwksVerifier {
       hasOtherAgentSignal: params.hasOtherAgentSignal,
       hasHumanSub: params.hasHumanSub,
       explicitAuthorizationToken: params.explicitAuthorizationToken,
-      gatewayResourceUri: configuredResourceUri,
+      gatewayResourceUri: this.config.gatewayResourceUri,
+      requestedGatewayResourceUri: params.gatewayResourceUri?.trim() || null,
       brokerIssuer,
       getBrokerJwksForKid: (kid) => this.getJwksForKid(kid),
-      allowLiveIssuerJwksRefresh: allowLiveRefresh,
+      allowLiveIssuerJwksRefresh: this.config.allowLiveWagJwksRefresh,
+      allowLocalhostJwks: this.config.wagAllowLocalhost,
       requestTimeoutMs: this.config.requestTimeoutMs,
       getCachedIssuerJwks: (issuerId) => {
         const entry = this.externalIssuerJwks.get(issuerId);
@@ -377,7 +406,7 @@ export class JwksVerifier {
         const nowMs = Date.now();
         const lastAttempt =
           this.externalIssuerLastRefreshAttempt.get(issuerId) ?? 0;
-        if (nowMs - lastAttempt < JWKS_KEY_REFRESH_COOLDOWN_MS) {
+        if (nowMs - lastAttempt < EXTERNAL_ISSUER_REFRESH_COOLDOWN_MS) {
           return false;
         }
         if (
@@ -564,6 +593,32 @@ export class SnapshotSyncManager {
 
       if (verifiedPayload.org.policy_version !== envelope.policy_version) {
         this.lastSyncError = "snapshot_policy_version_mismatch";
+        return {
+          ok: false,
+          changed: false,
+          policyVersion: this.activePolicyVersion,
+          error: this.lastSyncError,
+        };
+      }
+
+      if (
+        this.activeSnapshot &&
+        verifiedPayload.org.id !== this.activeSnapshot.org.id
+      ) {
+        this.lastSyncError = "snapshot_org_mismatch";
+        return {
+          ok: false,
+          changed: false,
+          policyVersion: this.activePolicyVersion,
+          error: this.lastSyncError,
+        };
+      }
+
+      if (
+        this.activePolicyVersion !== null &&
+        verifiedPayload.org.policy_version < this.activePolicyVersion
+      ) {
+        this.lastSyncError = "snapshot_policy_version_rollback";
         return {
           ok: false,
           changed: false,

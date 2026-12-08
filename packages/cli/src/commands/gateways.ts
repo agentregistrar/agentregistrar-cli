@@ -6,7 +6,8 @@ import { printJson, renderTable, requireConfirmation } from "../output.js";
 function printGatewaysHelp(): void {
   process.stdout.write(`Usage:
   agentregistrar gateways list
-  agentregistrar gateways create --name <name> --slug <slug> --platform <p> --mode <m> [--public-base-url <https://...>] [--dry-run]
+  agentregistrar gateways create --name <name> --slug <slug> --platform <p> --mode <m> [--public-base-url <https://...>] [--resource-uri <https://...>] [--dry-run]
+  agentregistrar gateways update <gatewayId> [--name <name>] [--mode <m>] [--public-base-url <https://...>] [--resource-uri <https://...>] [--clear-resource-uri] [--dry-run]
   agentregistrar gateways revoke <gatewayId> [--dry-run] [--yes]
 
 Platforms: agentgateway | bedrock_agentcore | envoy_grpc | custom
@@ -49,6 +50,7 @@ export async function runGatewaysCommand(
         mode: string;
         status: string;
         auth_key_prefix: string;
+        resource_uri?: string | null;
       }>;
     }>("/api/org/v1/gateways");
 
@@ -59,13 +61,14 @@ export async function runGatewaysCommand(
     } else {
       process.stdout.write(
         `${renderTable(
-          ["ID", "SLUG", "PLATFORM", "MODE", "STATUS", "KEY_PREFIX"],
+          ["ID", "SLUG", "PLATFORM", "MODE", "STATUS", "RESOURCE_URI", "KEY_PREFIX"],
           res.gateways.map((g) => [
             g.id,
             g.slug,
             g.platform,
             g.mode,
             g.status,
+            g.resource_uri ?? "-",
             g.auth_key_prefix,
           ]),
         )}\n`,
@@ -83,6 +86,7 @@ export async function runGatewaysCommand(
         platform: { type: "string" },
         mode: { type: "string" },
         "public-base-url": { type: "string" },
+        "resource-uri": { type: "string" },
         "dry-run": { type: "boolean", default: false },
         json: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
@@ -116,6 +120,9 @@ export async function runGatewaysCommand(
     if (parsed.values["public-base-url"]) {
       payload.public_base_url = parsed.values["public-base-url"].trim();
     }
+    if (parsed.values["resource-uri"]) {
+      payload.resource_uri = parsed.values["resource-uri"].trim();
+    }
 
     if (parsed.values["dry-run"]) {
       if (json) {
@@ -148,6 +155,76 @@ export async function runGatewaysCommand(
       );
       process.stdout.write(
         `Gateway secret (shown once): ${res.gateway_secret}\n`,
+      );
+    }
+    return EXIT_OK;
+  }
+
+  if (sub === "update") {
+    const parsed = parseArgs({
+      args: rest,
+      options: {
+        name: { type: "string" },
+        mode: { type: "string" },
+        "public-base-url": { type: "string" },
+        "resource-uri": { type: "string" },
+        "clear-resource-uri": { type: "boolean", default: false },
+        "dry-run": { type: "boolean", default: false },
+        json: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+      allowPositionals: true,
+    });
+    if (parsed.values.help) {
+      printGatewaysHelp();
+      return EXIT_OK;
+    }
+    const json = globals.json || parsed.values.json;
+    const gatewayId = parsed.positionals[0]?.trim();
+    if (!gatewayId) {
+      throw new CliError(EXIT_USAGE, "invalid_arguments", "Gateway ID is required.");
+    }
+    const payload: Record<string, unknown> = {};
+    if (parsed.values.name?.trim()) payload.name = parsed.values.name.trim();
+    if (parsed.values.mode?.trim()) payload.mode = parsed.values.mode.trim();
+    if (parsed.values["public-base-url"] !== undefined) {
+      payload.public_base_url = parsed.values["public-base-url"].trim() || null;
+    }
+    if (parsed.values["clear-resource-uri"]) {
+      payload.resource_uri = null;
+    } else if (parsed.values["resource-uri"] !== undefined) {
+      payload.resource_uri = parsed.values["resource-uri"].trim() || null;
+    }
+    if (Object.keys(payload).length === 0) {
+      throw new CliError(
+        EXIT_USAGE,
+        "invalid_arguments",
+        "Provide at least one field to update (--name, --mode, --public-base-url, --resource-uri, or --clear-resource-uri).",
+      );
+    }
+
+    const apiPath = `/api/org/v1/gateways/${encodeURIComponent(gatewayId)}`;
+    if (parsed.values["dry-run"]) {
+      if (json) {
+        printJson({ dry_run: true, method: "PATCH", path: apiPath, body: payload });
+      } else {
+        process.stdout.write(`[dry-run] PATCH ${apiPath} ${JSON.stringify(payload)}\n`);
+      }
+      return EXIT_OK;
+    }
+
+    const client = OrgApiClient.fromGlobals(globals);
+    const res = await client.patch<{
+      ok: true;
+      gateway: { id: string; slug: string; resource_uri?: string | null };
+    }>(apiPath, payload);
+    if (json) {
+      printJson(res);
+    } else {
+      process.stdout.write(
+        `Updated gateway '${res.gateway.slug}' (${res.gateway.id})` +
+          (res.gateway.resource_uri ? ` resource_uri=${res.gateway.resource_uri}` : "") +
+          ".\n",
       );
     }
     return EXIT_OK;

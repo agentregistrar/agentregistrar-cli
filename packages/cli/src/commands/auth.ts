@@ -25,7 +25,7 @@ function printAuthHelp(): void {
 
 Subcommands:
   configure           Save API URL, org token (ar_org_...), or gateway key to a profile
-  token               Mint or store a scoped headless CLI token (ar_cli_*) for agentregistrar attest
+  token               Mint or store a scoped headless CLI token (ar_cli_*) for attest or wag
   status              Show active profile, masked credentials, and optional live check
   profile list        List configured profiles
   profile use <name>  Switch active profile
@@ -248,7 +248,9 @@ export async function runAuthCommand(
       allowPositionals: false,
     });
     if (parsed.values.help) {
-      process.stdout.write("Usage: agentregistrar auth token --scope attest --agent <id> [--ttl <sec>] [--token <ar_cli_...>] [--json]\n");
+      process.stdout.write(
+        "Usage: agentregistrar auth token --scope <attest|wag> --agent <id> [--ttl <sec>] [--token <ar_cli_...>] [--token-stdin] [--json]\n",
+      );
       return EXIT_OK;
     }
     const json = globals.json || parsed.values.json;
@@ -257,6 +259,13 @@ export async function runAuthCommand(
       throw new CliError(EXIT_USAGE, "missing_agent_id", "--agent <id> is required.");
     }
     const scope = parsed.values.scope.trim() || "attest";
+    if (scope !== "attest" && scope !== "wag") {
+      throw new CliError(
+        EXIT_USAGE,
+        "invalid_scope",
+        `Invalid --scope '${scope}'. Expected 'attest' or 'wag'.`,
+      );
+    }
     const settings = resolveCliSettings({
       profile: globals.profile,
       apiUrl: globals.apiUrl,

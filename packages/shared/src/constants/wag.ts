@@ -12,6 +12,72 @@ export const WAG_TYP = "oauth-wag+jwt" as const;
 /** OAuth token type URI for WAG (RFC 8693 `requested_token_type` / response). */
 export const WAG_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:wag" as const;
 
+/** OAuth token type URI for OAuth 2.0 access tokens (RFC 8693 `subject_token_type`). */
+export const ACCESS_TOKEN_TYPE =
+  "urn:ietf:params:oauth:token-type:access_token" as const;
+
+/** Supported asymmetric JWS algorithms for inbound WAG verification (RFC 8725: never `none` or `HS*`). */
+export const SUPPORTED_INBOUND_WAG_ALGS = [
+  "ES256",
+  "ES384",
+  "RS256",
+  "PS256",
+  "EdDSA",
+] as const;
+
+export type SupportedInboundWagAlg = (typeof SUPPORTED_INBOUND_WAG_ALGS)[number];
+
+/** Standard/non-tenant JWT claim names disallowed in `tenant_claim_name` to prevent cross-tenant DoS/squatting. */
+export const DISALLOWED_TENANT_CLAIM_NAMES = [
+  "iss",
+  "aud",
+  "sub",
+  "exp",
+  "iat",
+  "nbf",
+  "jti",
+  "platform",
+  "scope",
+  "nickname",
+  "azp",
+  "client_id",
+] as const;
+
+/** Canonical shared issuer URL for Anthropic Claude Tag. */
+export const ANTHROPIC_SHARED_WAG_ISSUER =
+  "https://identity.anthropic.com/agents" as const;
+
+/** Strict Anthropic Claude Tag org tenant claim value pattern. */
+export const ANTHROPIC_TENANT_VALUE_PATTERN = /^org_[A-Za-z0-9_-]+$/;
+
+/** Strict Anthropic Claude Tag WIMSE subject prefix pattern. */
+export const ANTHROPIC_SUBJECT_PREFIX_PATTERN =
+  /^wimse:\/\/identity\.anthropic\.com\/org\/org_[A-Za-z0-9_-]+\/agent\/$/;
+
+/** Default monthly WAG exchange & trusted issuer limits per plan tier. */
+export const WAG_PLAN_LIMITS = {
+  free: {
+    maxTrustedWorkloadIssuers: 1,
+    maxMonthlyWagExchanges: 500,
+  },
+  pro: {
+    maxTrustedWorkloadIssuers: 3,
+    maxMonthlyWagExchanges: 10_000,
+  },
+  team: {
+    maxTrustedWorkloadIssuers: 10,
+    maxMonthlyWagExchanges: 100_000,
+  },
+  scale: {
+    maxTrustedWorkloadIssuers: null,
+    maxMonthlyWagExchanges: null,
+  },
+  enterprise: {
+    maxTrustedWorkloadIssuers: null,
+    maxMonthlyWagExchanges: null,
+  },
+} as const;
+
 /** RFC 8414 `authorization_grant_profiles_supported` identifier for WAG. */
 export const WAG_GRANT_PROFILE =
   "urn:ietf:params:oauth:grant-profile:wag" as const;

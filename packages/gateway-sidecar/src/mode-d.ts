@@ -6,6 +6,8 @@
  * `ar-gw-access+jwt`) or the verified signed policy snapshot's
  * `trusted_workload_issuers[].cached_jwks` (Path D2 direct WAG / Claude Tag).
  */
+import { lookup as dnsLookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import {
   decodeProtectedHeader,
   importJWK,
@@ -21,14 +23,21 @@ import {
   GW_ACCESS_TOKEN_TYP,
   PDP_ES256_ALG,
   PdpSnapshotPublicEs256JwkSchema,
+  PdpSnapshotPublicWagJwkSchema,
+  SUPPORTED_INBOUND_WAG_ALGS,
   WAG_MAX_CLOCK_SKEW_SECONDS,
   WAG_MAX_TTL_SECONDS,
   WAG_TYP,
   isKnownSharedWagIssuer,
+  type PdpSnapshotGatewayResource,
   type PdpSnapshotPayload,
   type PdpSnapshotPublicEs256Jwk,
+  type PdpSnapshotPublicWagJwk,
   type PdpSnapshotTrustedWorkloadIssuer,
+  type SupportedInboundWagAlg,
 } from "./contracts.js";
+
+const SUPPORTED_INBOUND_WAG_ALG_SET = new Set<string>(SUPPORTED_INBOUND_WAG_ALGS);
 
 const FORBIDDEN_HEADER_PARAMS = ["jwk", "jku", "x5u", "x5c"] as const;
 const OPAQUE_AR_TOKEN_PREFIXES = [
@@ -73,7 +82,7 @@ const WagClaimsSchema = z
     exp: z.number().int(),
     iat: z.number().int(),
     nbf: z.number().int().optional(),
-    jti: z.string().min(1),
+    jti: z.string().min(1).max(512),
     scope: z.string().optional(),
     tenant: z.string().min(1).optional(),
     aud_tenant: z.string().min(1).optional(),
@@ -99,6 +108,50 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function normalizeUrlNoTrailingSlash(url: string): string {
   return url.trim().replace(/\/+$/, "");
+}
+
+function normalizeJwtTyp(raw: unknown): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) {
+    return null;
+  }
+  return trimmed.startsWith("application/")
+    ? trimmed.slice("application/".length)
+    : trimmed;
+}
+
+function resolveAuthoritativeGatewayResourceUri(params: {
+  configuredUri?: string | null;
+  requestedUri?: string | null;
+  snapshotResources?: readonly PdpSnapshotGatewayResource[] | undefined;
+}): { ok: true; resourceUri: string | null } | { ok: false; errorCode: "wag_audience_mismatch" } {
+  const configured = params.configuredUri?.trim() || null;
+  const requested = params.requestedUri?.trim() || null;
+  if (configured) {
+    if (
+      requested &&
+      normalizeUrlNoTrailingSlash(requested) !==
+        normalizeUrlNoTrailingSlash(configured)
+    ) {
+      return { ok: false, errorCode: "wag_audience_mismatch" };
+    }
+    return { ok: true, resourceUri: configured };
+  }
+  if (requested) {
+    const normalizedRequested = normalizeUrlNoTrailingSlash(requested);
+    const matched = (params.snapshotResources ?? []).find(
+      (entry) =>
+        normalizeUrlNoTrailingSlash(entry.resource_uri) === normalizedRequested,
+    );
+    if (!matched) {
+      return { ok: false, errorCode: "wag_audience_mismatch" };
+    }
+    return { ok: true, resourceUri: matched.resource_uri };
+  }
+  return { ok: true, resourceUri: null };
 }
 
 function stripBearerPrefix(raw: string | null | undefined): string | null {
@@ -173,14 +226,107 @@ function extractPublicEs256Keys(rawKeys: readonly unknown[]): PdpSnapshotPublicE
   return keys;
 }
 
-function findMatchingKey(
-  keys: readonly PdpSnapshotPublicEs256Jwk[],
-  kid: string | null,
-): PdpSnapshotPublicEs256Jwk | null {
-  if (kid !== null) {
-    return keys.find((entry) => entry.kid === kid) ?? null;
+function extractPublicWagKeys(rawKeys: readonly unknown[]): PdpSnapshotPublicWagJwk[] {
+  const keys: PdpSnapshotPublicWagJwk[] = [];
+  for (const entry of rawKeys) {
+    if (
+      !isRecord(entry) ||
+      entry.d !== undefined ||
+      entry.p !== undefined ||
+      entry.q !== undefined ||
+      entry.dp !== undefined ||
+      entry.dq !== undefined ||
+      entry.qi !== undefined
+    ) {
+      continue;
+    }
+    if (entry.use !== undefined && entry.use !== "sig") {
+      continue;
+    }
+    const base: Record<string, unknown> = {
+      ...(typeof entry.kid === "string" && entry.kid.length > 0
+        ? { kid: entry.kid }
+        : {}),
+      ...(entry.use === "sig" ? { use: "sig" } : {}),
+    };
+    let candidate: Record<string, unknown> | null = null;
+    if (entry.kty === "EC" && (entry.crv === "P-256" || entry.crv === "P-384")) {
+      const expectedAlg = entry.crv === "P-256" ? "ES256" : "ES384";
+      if (entry.alg !== undefined && entry.alg !== expectedAlg) continue;
+      candidate = {
+        ...base,
+        kty: "EC",
+        crv: entry.crv,
+        x: entry.x,
+        y: entry.y,
+        ...(entry.alg === expectedAlg ? { alg: expectedAlg } : {}),
+      };
+    } else if (entry.kty === "RSA") {
+      if (
+        entry.alg !== undefined &&
+        entry.alg !== "RS256" &&
+        entry.alg !== "PS256"
+      ) {
+        continue;
+      }
+      candidate = {
+        ...base,
+        kty: "RSA",
+        n: entry.n,
+        e: entry.e,
+        ...(entry.alg === "RS256" || entry.alg === "PS256"
+          ? { alg: entry.alg }
+          : {}),
+      };
+    } else if (entry.kty === "OKP" && entry.crv === "Ed25519") {
+      if (entry.alg !== undefined && entry.alg !== "EdDSA") continue;
+      candidate = {
+        ...base,
+        kty: "OKP",
+        crv: "Ed25519",
+        x: entry.x,
+        ...(entry.alg === "EdDSA" ? { alg: "EdDSA" } : {}),
+      };
+    }
+    if (!candidate) continue;
+    const parsed = PdpSnapshotPublicWagJwkSchema.safeParse(candidate);
+    if (parsed.success) {
+      keys.push(parsed.data);
+    }
   }
-  return keys.length === 1 ? keys[0]! : null;
+  return keys;
+}
+
+function isJwkCompatibleWithAlg(
+  jwk: PdpSnapshotPublicWagJwk,
+  alg: SupportedInboundWagAlg,
+): boolean {
+  if (jwk.alg !== undefined && jwk.alg !== alg) {
+    return false;
+  }
+  switch (alg) {
+    case "ES256":
+      return jwk.kty === "EC" && jwk.crv === "P-256";
+    case "ES384":
+      return jwk.kty === "EC" && jwk.crv === "P-384";
+    case "RS256":
+    case "PS256":
+      return jwk.kty === "RSA";
+    case "EdDSA":
+      return jwk.kty === "OKP" && jwk.crv === "Ed25519";
+  }
+}
+
+function findMatchingKey<T extends PdpSnapshotPublicWagJwk>(
+  keys: readonly T[],
+  kid: string | null,
+  alg: SupportedInboundWagAlg,
+): T | null {
+  const compatible = keys.filter((entry) => isJwkCompatibleWithAlg(entry, alg));
+  if (kid !== null) {
+    return compatible.find((entry) => entry.kid === kid) ?? null;
+  }
+  return compatible.length === 1 ? compatible[0]! : null;
 }
 
 function normalizeScopeList(
@@ -281,10 +427,7 @@ function shouldVerifyAsModeD(params: {
   }
 
   if (params.peeked) {
-    const typ =
-      typeof params.peeked.header.typ === "string"
-        ? params.peeked.header.typ
-        : null;
+    const typ = normalizeJwtTyp(params.peeked.header.typ);
     if (typ === GW_ACCESS_TOKEN_TYP || typ === WAG_TYP) {
       return true;
     }
@@ -312,6 +455,7 @@ function shouldVerifyAsModeD(params: {
 function validateProtectedHeader(jwt: string): {
   ok: true;
   header: ProtectedHeaderParameters;
+  alg: SupportedInboundWagAlg;
 } | {
   ok: false;
   errorCode: string;
@@ -328,10 +472,13 @@ function validateProtectedHeader(jwt: string): {
       return { ok: false, errorCode: "invalid_wag_token" };
     }
   }
-  if (header.alg !== PDP_ES256_ALG) {
+  if (
+    typeof header.alg !== "string" ||
+    !SUPPORTED_INBOUND_WAG_ALG_SET.has(header.alg)
+  ) {
     return { ok: false, errorCode: "invalid_wag_token" };
   }
-  return { ok: true, header };
+  return { ok: true, header, alg: header.alg as SupportedInboundWagAlg };
 }
 
 function matchAudience(
@@ -363,7 +510,98 @@ async function readBoundedJson(response: Response): Promise<unknown> {
   return JSON.parse(utf8DecoderFatal.decode(new Uint8Array(buffer))) as unknown;
 }
 
-function assertValidHttpsJwksUri(rawUri: string): string {
+function isLoopbackIp(ip: string): boolean {
+  const lower = ip.toLowerCase();
+  if (lower === "::1" || lower === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  if (lower.startsWith("::ffff:")) {
+    return isLoopbackIp(lower.slice("::ffff:".length));
+  }
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower);
+}
+
+function isBlockedIpv4(ip: string): boolean {
+  const parts = ip.split(".").map((segment) => Number(segment));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b, c] = parts as [number, number, number, number];
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+function isBlockedIpv6(rawIp: string): boolean {
+  const ip = rawIp.toLowerCase().split("%")[0] ?? "";
+  if (ip === "::" || ip === "::1" || ip === "0:0:0:0:0:0:0:0" || ip === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  if (ip.startsWith("::ffff:")) {
+    const mapped = ip.slice("::ffff:".length);
+    if (mapped.includes(".")) {
+      return isBlockedIpv4(mapped);
+    }
+    const hexParts = mapped.split(":");
+    if (hexParts.length === 2) {
+      const hi = Number.parseInt(hexParts[0]!, 16);
+      const lo = Number.parseInt(hexParts[1]!, 16);
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        return isBlockedIpv4(
+          `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`,
+        );
+      }
+    }
+    return true;
+  }
+  const firstSegment = ip.split(":")[0] || "0";
+  const firstWord = Number.parseInt(firstSegment, 16);
+  if (!Number.isFinite(firstWord)) {
+    return true;
+  }
+  if ((firstWord & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+  if ((firstWord & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((firstWord & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
+  if ((firstWord & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  if (ip.startsWith("2001:db8:") || ip.startsWith("2001:0db8:")) return true;
+  if (ip.startsWith("64:ff9b:")) return true; // NAT64
+  return false;
+}
+
+function isBlockedIpAddress(ip: string, allowLocalhost: boolean): boolean {
+  if (allowLocalhost && isLoopbackIp(ip)) {
+    return false;
+  }
+  const version = isIP(ip);
+  if (version === 4) {
+    return isBlockedIpv4(ip);
+  }
+  if (version === 6) {
+    return isBlockedIpv6(ip);
+  }
+  return true;
+}
+
+/**
+ * Validates that a JWKS / OIDC discovery URL uses `https:` and does not target
+ * loopback, RFC1918, link-local, metadata, or private IPv4/IPv6 addresses
+ * (including DNS resolution checks to prevent in-VPC SSRF).
+ */
+export async function assertSsrfSafeHttpsUrl(
+  rawUri: string,
+  allowLocalhost = false,
+): Promise<string> {
   const trimmed = rawUri.trim();
   if (!trimmed || /\s/.test(trimmed)) {
     throw new Error("invalid_jwks_uri");
@@ -374,24 +612,63 @@ function assertValidHttpsJwksUri(rawUri: string): string {
   } catch {
     throw new Error("invalid_jwks_uri");
   }
-  if (
-    parsed.protocol !== "https:" ||
-    !parsed.hostname ||
-    parsed.username ||
-    parsed.password
-  ) {
+  if (!parsed.hostname || parsed.username || parsed.password) {
     throw new Error("invalid_jwks_uri");
   }
+  const rawHost = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  const isLocalhostName =
+    rawHost === "localhost" || rawHost === "127.0.0.1" || rawHost === "::1";
+
+  if (parsed.protocol !== "https:") {
+    if (!(allowLocalhost && parsed.protocol === "http:" && isLocalhostName)) {
+      throw new Error("invalid_jwks_uri");
+    }
+  }
+
+  if (
+    !allowLocalhost &&
+    (rawHost === "localhost" ||
+      rawHost.endsWith(".localhost") ||
+      rawHost.endsWith(".local") ||
+      rawHost.endsWith(".internal"))
+  ) {
+    throw new Error("ssrf_blocked_host");
+  }
+
+  if (isIP(rawHost) !== 0) {
+    if (isBlockedIpAddress(rawHost, allowLocalhost)) {
+      throw new Error("ssrf_blocked_ip");
+    }
+    return trimmed;
+  }
+
+  let addresses: Array<{ address: string }>;
+  try {
+    addresses = await dnsLookup(rawHost, { all: true, verbatim: true });
+  } catch {
+    throw new Error("jwks_dns_lookup_failed");
+  }
+  if (addresses.length === 0) {
+    throw new Error("jwks_dns_lookup_failed");
+  }
+  for (const record of addresses) {
+    if (isBlockedIpAddress(record.address, allowLocalhost)) {
+      throw new Error("ssrf_blocked_ip");
+    }
+  }
+
   return trimmed;
 }
 
-async function fetchIssuerEs256JwksLive(
+async function fetchIssuerWagJwksLive(
   issuer: PdpSnapshotTrustedWorkloadIssuer,
   timeoutMs: number,
-): Promise<PdpSnapshotPublicEs256Jwk[]> {
-  let jwksUri = issuer.jwks_uri ?? null;
+  allowLocalhost: boolean,
+): Promise<PdpSnapshotPublicWagJwk[]> {
+  let jwksUri = issuer.jwks_uri ?? issuer.discovered_jwks_uri ?? null;
   if (!jwksUri) {
     const normalizedIssuer = normalizeUrlNoTrailingSlash(issuer.issuer_url);
+    await assertSsrfSafeHttpsUrl(normalizedIssuer, allowLocalhost);
     const parsedIssuer = new URL(normalizedIssuer);
     const pathPart =
       parsedIssuer.pathname === "/"
@@ -405,6 +682,7 @@ async function fetchIssuerEs256JwksLive(
       ]),
     );
     for (const url of candidates) {
+      await assertSsrfSafeHttpsUrl(url, allowLocalhost);
       const res = await fetch(url, {
         method: "GET",
         headers: { accept: "application/json" },
@@ -419,10 +697,10 @@ async function fetchIssuerEs256JwksLive(
       if (!parsed.success) {
         continue;
       }
-      if (parsed.data.issuer !== normalizedIssuer) {
+      if (normalizeUrlNoTrailingSlash(parsed.data.issuer) !== normalizedIssuer) {
         throw new Error("issuer_metadata_mismatch");
       }
-      jwksUri = assertValidHttpsJwksUri(parsed.data.jwks_uri);
+      jwksUri = await assertSsrfSafeHttpsUrl(parsed.data.jwks_uri, allowLocalhost);
       break;
     }
   }
@@ -430,7 +708,7 @@ async function fetchIssuerEs256JwksLive(
   if (!jwksUri) {
     throw new Error("jwks_unavailable");
   }
-  const validatedJwksUri = assertValidHttpsJwksUri(jwksUri);
+  const validatedJwksUri = await assertSsrfSafeHttpsUrl(jwksUri, allowLocalhost);
 
   const response = await fetch(validatedJwksUri, {
     method: "GET",
@@ -445,7 +723,7 @@ async function fetchIssuerEs256JwksLive(
   if (!isRecord(body) || !Array.isArray(body.keys)) {
     throw new Error("jwks_invalid");
   }
-  const keys = extractPublicEs256Keys(body.keys);
+  const keys = extractPublicWagKeys(body.keys);
   if (keys.length === 0) {
     throw new Error("jwks_invalid");
   }
@@ -458,13 +736,17 @@ export interface VerifySidecarModeDParams {
   hasOtherAgentSignal: boolean;
   hasHumanSub: boolean;
   explicitAuthorizationToken?: boolean;
+  /** Authoritative server-configured gateway resource URI (`GATEWAY_RESOURCE_URI`). */
   gatewayResourceUri?: string | null;
+  /** Untrusted request-supplied gateway resource URI (never overrides server config; must match snapshot if unset). */
+  requestedGatewayResourceUri?: string | null;
   brokerIssuer: string;
   getBrokerJwksForKid: (kid: string | undefined) => Promise<JSONWebKeySet>;
   allowLiveIssuerJwksRefresh: boolean;
+  allowLocalhostJwks?: boolean;
   requestTimeoutMs: number;
-  getCachedIssuerJwks: (issuerId: string) => PdpSnapshotPublicEs256Jwk[] | null;
-  setCachedIssuerJwks: (issuerId: string, keys: PdpSnapshotPublicEs256Jwk[]) => void;
+  getCachedIssuerJwks: (issuerId: string) => PdpSnapshotPublicWagJwk[] | null;
+  setCachedIssuerJwks: (issuerId: string, keys: PdpSnapshotPublicWagJwk[]) => void;
   canRefreshIssuerJwks: (issuerId: string) => boolean;
 }
 
@@ -513,12 +795,39 @@ export async function verifySidecarModeDToken(
     };
   }
   const header = headerCheck.header;
+  const alg = headerCheck.alg;
   const kid = typeof header.kid === "string" && header.kid.length > 0 ? header.kid : null;
-  const typ = typeof header.typ === "string" ? header.typ : null;
+  const typ = normalizeJwtTyp(header.typ);
   const nowSec = Math.floor(Date.now() / 1000);
-  const configuredGatewayResourceUri = params.gatewayResourceUri?.trim() || null;
 
-  // Path D1: Agent Registrar Gateway Access Token (`ar-gw-access+jwt`)
+  const resolvedResource = resolveAuthoritativeGatewayResourceUri({
+    configuredUri: params.gatewayResourceUri,
+    requestedUri: params.requestedGatewayResourceUri,
+    snapshotResources: params.snapshot.gateway_resources,
+  });
+  if (!resolvedResource.ok) {
+    return {
+      present: true,
+      valid: false,
+      path: typ === GW_ACCESS_TOKEN_TYP ? "gateway_access_token" : "direct_wag",
+      errorCode: resolvedResource.errorCode,
+      externalIss:
+        typeof peeked.payload.external_iss === "string"
+          ? peeked.payload.external_iss
+          : typeof peeked.payload.iss === "string"
+            ? peeked.payload.iss.trim()
+            : null,
+      externalSub:
+        typeof peeked.payload.external_sub === "string"
+          ? peeked.payload.external_sub
+          : typeof peeked.payload.sub === "string"
+            ? peeked.payload.sub.trim()
+            : null,
+    };
+  }
+  const configuredGatewayResourceUri = resolvedResource.resourceUri;
+
+  // Path D1: Agent Registrar Gateway Access Token (`ar-gw-access+jwt`, strictly ES256)
   if (typ === GW_ACCESS_TOKEN_TYP) {
     const peekedExtIss =
       typeof peeked.payload.external_iss === "string"
@@ -529,10 +838,21 @@ export async function verifySidecarModeDToken(
         ? peeked.payload.external_sub
         : null;
 
+    if (alg !== PDP_ES256_ALG) {
+      return {
+        present: true,
+        valid: false,
+        path: "gateway_access_token",
+        errorCode: "invalid_wag_token",
+        externalIss: peekedExtIss,
+        externalSub: peekedExtSub,
+      };
+    }
+
     try {
       const brokerJwks = await params.getBrokerJwksForKid(kid ?? undefined);
       const brokerKeys = extractPublicEs256Keys(brokerJwks.keys as readonly JWK[]);
-      const matchedKey = findMatchingKey(brokerKeys, kid);
+      const matchedKey = findMatchingKey(brokerKeys, kid, PDP_ES256_ALG);
       if (!matchedKey) {
         return {
           present: true,
@@ -747,6 +1067,9 @@ export async function verifySidecarModeDToken(
   }
 
   const issuer = matchedIssuers[0]!;
+  const normalizedClaudeTagTyps = CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS.map((t) =>
+    t === null ? null : normalizeJwtTyp(t),
+  );
   if (issuer.profile === "wag") {
     if (typ !== WAG_TYP) {
       return {
@@ -759,7 +1082,7 @@ export async function verifySidecarModeDToken(
         externalSub: peekedSub || null,
       };
     }
-  } else if (!CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS.includes(typ)) {
+  } else if (!normalizedClaudeTagTyps.includes(typ)) {
     return {
       present: true,
       valid: false,
@@ -772,11 +1095,11 @@ export async function verifySidecarModeDToken(
   }
 
   const overlayKeys = params.getCachedIssuerJwks(issuer.id);
-  const initialKeys =
+  const initialKeys: readonly PdpSnapshotPublicWagJwk[] =
     overlayKeys && overlayKeys.length > 0
       ? overlayKeys
       : (issuer.cached_jwks?.keys ?? []);
-  let matchedKey = findMatchingKey(initialKeys, kid);
+  let matchedKey = findMatchingKey(initialKeys, kid, alg);
 
   if (
     !matchedKey &&
@@ -784,12 +1107,13 @@ export async function verifySidecarModeDToken(
     params.canRefreshIssuerJwks(issuer.id)
   ) {
     try {
-      const refreshed = await fetchIssuerEs256JwksLive(
+      const refreshed = await fetchIssuerWagJwksLive(
         issuer,
         params.requestTimeoutMs,
+        Boolean(params.allowLocalhostJwks),
       );
       params.setCachedIssuerJwks(issuer.id, refreshed);
-      matchedKey = findMatchingKey(refreshed, kid);
+      matchedKey = findMatchingKey(refreshed, kid, alg);
     } catch {
       matchedKey = null;
     }
@@ -808,9 +1132,9 @@ export async function verifySidecarModeDToken(
   }
 
   try {
-    const key = await importJWK(matchedKey, PDP_ES256_ALG);
+    const key = await importJWK(matchedKey, alg);
     const verified = await jwtVerify(token, key, {
-      algorithms: [PDP_ES256_ALG],
+      algorithms: [alg],
       clockTolerance: WAG_MAX_CLOCK_SKEW_SECONDS,
       currentDate: new Date(nowSec * 1000),
     });
@@ -841,14 +1165,25 @@ export async function verifySidecarModeDToken(
       };
     }
 
+    // Security invariant (P1): NEVER fall back to `brokerIssuer` for Path D2
+    // direct gateway verification. Fail closed if no gateway resource URI exists.
     const snapshotResources = (params.snapshot.gateway_resources ?? []).map(
       (r) => r.resource_uri,
     );
     const expectedAudiences = configuredGatewayResourceUri
       ? [configuredGatewayResourceUri]
-      : snapshotResources.length > 0
-        ? snapshotResources
-        : [normalizeUrlNoTrailingSlash(params.brokerIssuer)];
+      : snapshotResources;
+    if (expectedAudiences.length === 0) {
+      return {
+        present: true,
+        valid: false,
+        path: "direct_wag",
+        errorCode: "wag_audience_mismatch",
+        trustedIssuerId: issuer.id,
+        externalIss: claims.iss,
+        externalSub: claims.sub,
+      };
+    }
     const audCheck = matchAudience(claims.aud, expectedAudiences);
     if (!audCheck.ok) {
       return {

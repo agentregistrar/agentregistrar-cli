@@ -45,7 +45,34 @@ function buildAgentgatewayConfig(targets: readonly EjectTargetItem[]): string {
     allowMethods: ["GET", "POST", "DELETE", "OPTIONS"],
   };
 
-  const routes = targets.flatMap((t) => {
+  const prmRoute = {
+    name: "mcp-protected-resource-metadata",
+    gateways: ["default"],
+    matches: [
+      { path: { exact: "/.well-known/oauth-protected-resource" } },
+      ...targets.map((t) => ({
+        path: { exact: "/.well-known/oauth-protected-resource/wag/" + t.slug },
+      })),
+    ],
+    policies: {
+      cors: {
+        allowOrigins: ["*"],
+        allowMethods: ["GET", "OPTIONS"],
+      },
+      responseHeaderModifier: {
+        set: {
+          "content-type": "application/json",
+          "cache-control": "public, max-age=300",
+        },
+      },
+      directResponse: {
+        status: 200,
+        body: '{"resource":"${GATEWAY_RESOURCE_URI}","authorization_servers":["https://agentregistrar.dev"],"bearer_methods_supported":["header"]}',
+      },
+    },
+  };
+
+  const targetRoutes = targets.flatMap((t) => {
     const sharedPolicies = {
       cors: corsPolicy,
       jwtAuth: {
@@ -62,7 +89,6 @@ function buildAgentgatewayConfig(targets: readonly EjectTargetItem[]): string {
           "x-agent-id",
           "x-agent-token",
           "x-stepup-token",
-          "x-ar-gateway-key",
           "mcp-session-id",
         ],
         protocol: {
@@ -95,6 +121,27 @@ function buildAgentgatewayConfig(targets: readonly EjectTargetItem[]): string {
       },
     };
 
+    const modeDPolicies = {
+      cors: corsPolicy,
+      extAuthz: {
+        host: "${AR_SIDECAR_GRPC_HOST:-gateway-sidecar:4101}",
+        failureMode: "deny",
+        includeRequestHeaders: [
+          "authorization",
+          "x-stepup-token",
+          "mcp-session-id",
+        ],
+        protocol: {
+          grpc: {},
+        },
+      },
+      requestHeaderModifier: {
+        remove: ["authorization"],
+      },
+      mcpAuthorization: sharedPolicies.mcpAuthorization,
+      mcpGuardrails: sharedPolicies.mcpGuardrails,
+    };
+
     const backends = [
       {
         mcp: {
@@ -105,6 +152,13 @@ function buildAgentgatewayConfig(targets: readonly EjectTargetItem[]): string {
     ];
 
     return [
+      {
+        name: "mcp-" + t.slug + "-mode-d-wag",
+        gateways: ["default"],
+        matches: [{ path: { exact: "/wag/" + t.slug } }],
+        policies: modeDPolicies,
+        backends,
+      },
       {
         name: "mcp-" + t.slug + "-mode-a",
         gateways: ["default"],
@@ -121,6 +175,8 @@ function buildAgentgatewayConfig(targets: readonly EjectTargetItem[]): string {
       },
     ];
   });
+
+  const routes = [prmRoute, ...targetRoutes];
 
   const doc = {
     config: {
@@ -147,13 +203,13 @@ function buildDockerCompose(controlPlaneUrl: string, defaultTarget: string): str
   const compose = {
     services: {
       "gateway-sidecar": {
-        image: "ghcr.io/agentregistrar/gateway-sidecar:0.1.0",
+        image: "ghcr.io/agentregistrar/gateway-sidecar:0.2.1",
         restart: "unless-stopped",
         ports: ["127.0.0.1:4100:4100", "127.0.0.1:4101:4101"],
         environment: {
           CONTROL_PLANE_URL: controlPlaneUrl,
           GATEWAY_SYNC_TOKEN: "${AR_GATEWAY_KEY:?set AR_GATEWAY_KEY}",
-          GATEWAY_SHARED_KEY: "${GATEWAY_SHARED_KEY:?set GATEWAY_SHARED_KEY}",
+          GATEWAY_RESOURCE_URI: "${GATEWAY_RESOURCE_URI:-}",
           DEFAULT_MCP_TARGET: defaultTarget,
           GRPC_ENABLED: "true",
           HTTP_PORT: "4100",
@@ -180,7 +236,7 @@ function buildDockerCompose(controlPlaneUrl: string, defaultTarget: string): str
         command: ["-f", "/etc/agentgateway/config.yaml"],
         environment: {
           AR_SIDECAR_GRPC_HOST: "gateway-sidecar:4101",
-          GATEWAY_SHARED_KEY: "${GATEWAY_SHARED_KEY:?set GATEWAY_SHARED_KEY}",
+          GATEWAY_RESOURCE_URI: "${GATEWAY_RESOURCE_URI:-}",
           IDP_ISSUER: "${IDP_ISSUER:?set IDP_ISSUER}",
           IDP_AUDIENCE: "${IDP_AUDIENCE:?set IDP_AUDIENCE}",
           IDP_JWKS_URL: "${IDP_JWKS_URL:?set IDP_JWKS_URL}",
@@ -308,12 +364,14 @@ function buildReadme(
     "",
     "```bash",
     'export AR_GATEWAY_KEY="ar_gw_..."',
-    'export GATEWAY_SHARED_KEY="replace-with-random-secret"',
+    'export GATEWAY_RESOURCE_URI="https://mcp.example.com"  # required for Mode D WAG routes',
     'export IDP_ISSUER="https://idp.example.com"',
     'export IDP_AUDIENCE="mcp"',
     'export IDP_JWKS_URL="https://idp.example.com/.well-known/jwks.json"',
     "docker compose -f docker-compose.sidecar.yml up -d",
     "```",
+    "",
+    "> Note: `agentgateway` communicates with `gateway-sidecar` over Envoy v3 gRPC (`:4101`) on the private compose/pod network, so `GATEWAY_SHARED_KEY` is intentionally omitted (gRPC extAuthz does not inject custom `x-ar-gateway-key` headers).",
     "",
     "## Production Secrets (Kubernetes ESO / Vault)",
     "",

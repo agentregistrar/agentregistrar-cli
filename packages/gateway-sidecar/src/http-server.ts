@@ -204,6 +204,7 @@ export function createSidecarHttpApp(deps: HttpServerDeps): Hono {
       explicitModeDToken ?? c.req.header("authorization") ?? null;
     const gatewayResourceUri =
       c.req.header("x-ar-gateway-resource-uri")?.trim() || null;
+    const argsHash = c.req.header("x-ar-args-hash")?.trim() || null;
 
     const { result, targetSlug: resolvedTarget, requestedTool } =
       await evaluateExtAuthzSignals({
@@ -220,6 +221,7 @@ export function createSidecarHttpApp(deps: HttpServerDeps): Hono {
           rawAuthorizationToken,
           explicitAuthorizationToken: Boolean(explicitModeDToken),
           gatewayResourceUri,
+          argsHash,
           requestedTool: c.req.header("x-ar-requested-tool")?.trim() || null,
           targetSlug,
         },

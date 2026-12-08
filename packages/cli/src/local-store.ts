@@ -222,21 +222,24 @@ export function saveCliToken(entry: StoredCliToken): string {
 export function findCliToken(params: {
   agentId?: string;
   scope?: string;
+  apiUrl?: string;
 }): StoredCliToken | null {
   const store = loadCredentialsStore();
   const scope = params.scope?.trim() || "attest";
+  const normalizedApiUrl = params.apiUrl ? normalizeBaseUrl(params.apiUrl) : null;
+  const matchesApiUrl = (entry: StoredCliToken): boolean =>
+    !normalizedApiUrl || normalizeBaseUrl(entry.api_url) === normalizedApiUrl;
+
   if (params.agentId) {
     const exact = store.cli_tokens[makeCredentialKey(params.agentId, scope)];
-    if (exact) return exact;
+    if (exact && matchesApiUrl(exact)) return exact;
   }
   const candidates = Object.values(store.cli_tokens).filter(
     (entry) =>
       entry.scope === scope &&
-      (!params.agentId || entry.agent_id === params.agentId),
+      (!params.agentId || entry.agent_id === params.agentId) &&
+      matchesApiUrl(entry),
   );
-  if (candidates.length === 1) {
-    return candidates[0] ?? null;
-  }
   return candidates[0] ?? null;
 }
 

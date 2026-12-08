@@ -37,6 +37,7 @@ export class RouterSnapshotManager {
   private readonly controlPlaneUrl: string | null;
   private readonly gatewayKey: string | null;
   private readonly offlineSnapshotPath: string | null;
+  private readonly allowUnsignedSnapshot: boolean;
   private readonly staticSnapshot: PdpSnapshotPayload | null;
   private readonly localPolicyOverlay: ResolvedLocalPolicy | null;
   private readonly modeOverride?: PolicyMode;
@@ -50,6 +51,8 @@ export class RouterSnapshotManager {
   private readonly localTargetsProvider?: () => LocalTargetConfig[];
 
   private snapshot: PdpSnapshotPayload | null = null;
+  private verifiedOrgId: string | null = null;
+  private lastVerifiedPolicyVersion: number | null = null;
   private localTargetSlugs = new Set<string>();
   private etag: string | null = null;
   private lastSyncMs = 0;
@@ -61,6 +64,7 @@ export class RouterSnapshotManager {
     controlPlaneUrl?: string;
     gatewayKey?: string;
     offlineSnapshotPath?: string;
+    allowUnsignedSnapshot?: boolean;
     staticSnapshot?: PdpSnapshotPayload;
     localPolicyOverlay?: ResolvedLocalPolicy | null;
     modeOverride?: PolicyMode;
@@ -78,6 +82,7 @@ export class RouterSnapshotManager {
       : null;
     this.gatewayKey = params.gatewayKey ?? null;
     this.offlineSnapshotPath = params.offlineSnapshotPath ?? null;
+    this.allowUnsignedSnapshot = params.allowUnsignedSnapshot ?? false;
     this.staticSnapshot = params.staticSnapshot ?? null;
     this.localPolicyOverlay = params.localPolicyOverlay ?? null;
     this.modeOverride = params.modeOverride;
@@ -272,15 +277,15 @@ export class RouterSnapshotManager {
           return;
         }
         const parsed = JSON.parse(rawText) as Record<string, unknown>;
-        if (parsed && typeof parsed === "object" && "jwks" in parsed && parsed.jwks && typeof parsed.jwks === "object") {
-          const jwksDoc = parsed.jwks as { keys?: unknown[] };
-          if (Array.isArray(jwksDoc.keys)) {
-            this.jwksVerifier.setStaticJwks({ keys: jwksDoc.keys as any });
-          }
-        }
+        // Security invariant (P1): NEVER load trust-anchor JWKS from inside the
+        // offline snapshot file itself (must be configured via --jwks-file or control plane).
         if (parsed && typeof parsed === "object" && typeof parsed.snapshot_jwt === "string") {
           const verified = await this.jwksVerifier.verifySnapshotJwt(parsed.snapshot_jwt);
           this.applySnapshot(verified, typeof parsed.etag === "string" ? parsed.etag : null);
+          return;
+        }
+        if (!this.allowUnsignedSnapshot) {
+          this.lastError = "unsigned_offline_snapshot_rejected";
           return;
         }
         const payload = PdpSnapshotPayloadSchema.parse(parsed);
@@ -335,11 +340,27 @@ export class RouterSnapshotManager {
       }
       const rawJson: unknown = await resp.json();
       const envelope = PdpSignedSnapshotEnvelopeSchema.parse(rawJson);
-      const verified = await this.jwksVerifier.verifySnapshotJwt(envelope.snapshot_jwt);
+      const verified = await this.jwksVerifier.verifySnapshotJwt(
+        envelope.snapshot_jwt,
+        { maxStalenessSeconds: this.maxStalenessSeconds },
+      );
       if (verified.org.policy_version !== envelope.policy_version) {
         this.lastError = "snapshot_policy_version_mismatch";
         return;
       }
+      if (this.verifiedOrgId !== null && verified.org.id !== this.verifiedOrgId) {
+        this.lastError = "snapshot_org_mismatch";
+        return;
+      }
+      if (
+        this.lastVerifiedPolicyVersion !== null &&
+        verified.org.policy_version < this.lastVerifiedPolicyVersion
+      ) {
+        this.lastError = "snapshot_policy_version_rollback";
+        return;
+      }
+      this.verifiedOrgId = verified.org.id;
+      this.lastVerifiedPolicyVersion = verified.org.policy_version;
       const respEtag = resp.headers.get("etag")?.trim() || envelope.etag;
       this.applySnapshot(verified, respEtag);
     } catch (err) {

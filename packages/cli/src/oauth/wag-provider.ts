@@ -121,7 +121,7 @@ async function fetchJsonMetadata(
       method: "GET",
       headers: {
         accept: "application/json",
-        "user-agent": "agentregistrar-cli/0.4.0",
+        "user-agent": "agentregistrar-cli/0.4.1",
       },
       redirect: "follow",
       signal: AbortSignal.timeout(timeoutMs),
@@ -225,7 +225,7 @@ async function probeWwwAuthenticateResourceMetadata(
       headers: {
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
-        "user-agent": "agentregistrar-cli/0.4.0",
+        "user-agent": "agentregistrar-cli/0.4.1",
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -236,7 +236,7 @@ async function probeWwwAuthenticateResourceMetadata(
           capabilities: {},
           clientInfo: {
             name: "agentregistrar-wag-probe",
-            version: "0.4.0",
+            version: "0.4.1",
           },
         },
       }),
@@ -414,16 +414,19 @@ async function resolveBrokerWagCredentials(
     defaultAgentId: options.agentId,
   });
 
-  const agentId = options.agentId?.trim() || settings.defaultAgentId;
-  const storedWag = findCliToken({ agentId, scope: "wag" });
-  const storedAttest = storedWag ? null : findCliToken({ agentId, scope: "attest" });
-  const stored = storedWag ?? storedAttest;
-
+  // Security invariant (P1): never let a cached CLI token's `api_url` from a
+  // different profile/environment override the active profile or `--api-url` / `AR_API_URL`.
   const effectiveApiUrl = (
     options.apiUrl?.trim() ||
-    stored?.api_url?.trim() ||
     settings.apiUrl
   ).replace(/\/+$/, "");
+
+  const agentId = options.agentId?.trim() || settings.defaultAgentId;
+  const stored = findCliToken({
+    agentId,
+    scope: "wag",
+    apiUrl: effectiveApiUrl,
+  });
 
   const explicitToken = options.token?.trim() || process.env.AR_CLI_TOKEN?.trim();
   if (explicitToken) {
@@ -491,9 +494,9 @@ async function resolveBrokerWagCredentials(
 
   throw new WagAuthError(
     "missing_broker_credentials",
-    `No Agent Registrar OAuth session, CLI token, or gateway key found in ${getCredentialsStorePath()}.`,
+    `No Agent Registrar OAuth session, wag-scoped CLI token, or gateway key found for ${effectiveApiUrl} in ${getCredentialsStorePath()}.`,
     {
-      hint: "Run 'agentregistrar init', 'agentregistrar auth configure --gateway-key ar_gw_...', or set AR_CLI_TOKEN / AR_GATEWAY_KEY.",
+      hint: "Run 'agentregistrar init', 'agentregistrar auth token --scope wag --agent <id>', or set AR_CLI_TOKEN / AR_GATEWAY_KEY.",
     },
   );
 }

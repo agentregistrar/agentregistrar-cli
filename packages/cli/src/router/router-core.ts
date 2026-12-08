@@ -5,6 +5,7 @@ import {
   evaluatePolicy,
   type EvaluatePolicyResult,
   type VerifiedAgentTokenSignal,
+  type VerifiedModeDSignal,
   type VerifiedStepupTokenSignal,
 } from "@agentregistrar/broker-core/pdp/evaluate";
 import { inspectSqlQuery } from "@agentregistrar/broker-core/pdp/sql-inspector";
@@ -45,32 +46,42 @@ export type LocalApproveMode = "auto" | "elicitation" | "os" | "off";
 
 export interface UpstreamExecutor {
   getTargetSlugs(): string[];
-  listTools(slug: string, forceRefresh?: boolean): Promise<McpToolDefinitionLike[]>;
+  listTools(
+    slug: string,
+    forceRefresh?: boolean,
+    callerAgentId?: string,
+  ): Promise<McpToolDefinitionLike[]>;
   callTool(
     slug: string,
     toolName: string,
     args: Record<string, unknown>,
+    callerAgentId?: string,
   ): Promise<{ content: unknown[]; isError?: boolean; structuredContent?: unknown }>;
   listResources?(
     slug: string,
     cursor?: string,
+    callerAgentId?: string,
   ): Promise<{ resources: Array<Record<string, unknown>>; nextCursor?: string }>;
   listResourceTemplates?(
     slug: string,
     cursor?: string,
+    callerAgentId?: string,
   ): Promise<{ resourceTemplates: Array<Record<string, unknown>>; nextCursor?: string }>;
   readResource?(
     slug: string,
     uri: string,
+    callerAgentId?: string,
   ): Promise<{ contents: Array<Record<string, unknown>> }>;
   listPrompts?(
     slug: string,
     cursor?: string,
+    callerAgentId?: string,
   ): Promise<{ prompts: Array<Record<string, unknown>>; nextCursor?: string }>;
   getPrompt?(
     slug: string,
     name: string,
     args?: Record<string, string>,
+    callerAgentId?: string,
   ): Promise<{ description?: string; messages: Array<Record<string, unknown>> }>;
 }
 
@@ -206,26 +217,25 @@ function extractEvaluationReason(
   }
 }
 
-function isRuleMonitorMode(
-  snapshot: PdpSnapshotPayload,
+/**
+ * Returns true ONLY when `evaluatePolicy()` explicitly allowed the call under a
+ * monitor-mode rule (`decision === "allow"` with `monitor_would_deny === true`).
+ *
+ * Security invariant (P0-5): Monitor mode MUST NEVER override hard identity /
+ * revocation denials (`agent_revoked`, `agent_suspended`, `owner_mismatch`,
+ * invalid/missing token) or `enforce`-mode org/team ceilings (`decision === "deny"`).
+ */
+function isEvaluatePolicyShadowMonitorAllow(
   evaluation: EvaluatePolicyResult,
-  targetSlug: string,
-  routerModeOverride?: PolicyMode,
 ): boolean {
-  if (routerModeOverride === "monitor") return true;
+  if (evaluation.decision !== "allow") {
+    return false;
+  }
   const ext = evaluation as EvaluatePolicyResult & {
     monitor_would_deny?: boolean;
     would_deny?: boolean;
-    mode?: PolicyMode;
   };
-  if (ext.monitor_would_deny === true || ext.would_deny === true || ext.mode === "monitor") {
-    return true;
-  }
-  const matchingRules = snapshot.policy_rules.filter(
-    (r) => !r.target_slug || r.target_slug === targetSlug,
-  );
-  if (matchingRules.length === 0) return false;
-  return matchingRules.every((r) => (r as { mode?: PolicyMode }).mode === "monitor");
+  return ext.monitor_would_deny === true || ext.would_deny === true;
 }
 
 export class VirtualMcpRouterEngine {
@@ -409,9 +419,11 @@ export class VirtualMcpRouterEngine {
   }): {
     evalSnapshot: PdpSnapshotPayload;
     agentId: string;
+    modeAAgentId: string | null;
     callerSub: string;
     callerScopes: string[];
     agentTokenSignal: VerifiedAgentTokenSignal | null;
+    modeDToken: VerifiedModeDSignal | null;
   } {
     const { snapshot, requestedAgentId, inboundIdentity, agentTokenSignal } = params;
     if (!inboundIdentity) {
@@ -419,45 +431,24 @@ export class VirtualMcpRouterEngine {
       return {
         evalSnapshot: snapshot,
         agentId: requestedAgentId,
+        modeAAgentId: requestedAgentId,
         callerSub,
         callerScopes,
         agentTokenSignal,
+        modeDToken: null,
       };
     }
 
-    const evalSnapshot: PdpSnapshotPayload = inboundIdentity.syntheticAgent
-      ? {
-          ...snapshot,
-          agents: [...snapshot.agents, inboundIdentity.syntheticAgent],
-        }
-      : snapshot;
-    const matchedAgent =
-      evalSnapshot.agents.find((a) => a.id === inboundIdentity.agentId) ?? null;
-
-    // A cryptographically verified Mode D bearer token (`ar-gw-access+jwt` or ES256 WAG)
-    // satisfies `require_signed_agent_token` unless an explicit `X-Agent-Token` was supplied.
-    const effectiveAgentTokenSignal: VerifiedAgentTokenSignal | null =
-      agentTokenSignal ??
-      (matchedAgent
-        ? {
-            present: true,
-            valid: true,
-            agentId: matchedAgent.id,
-            orgId: evalSnapshot.org.id,
-            ownerType: matchedAgent.owner_type,
-            stewardSub:
-              matchedAgent.owner_type === "human"
-                ? matchedAgent.owner_human_sub
-                : (matchedAgent.steward_sub ?? inboundIdentity.stewardSub),
-          }
-        : null);
-
+    // Security invariant (P1): Route Mode D directly through shared `evaluatePolicy({ modeDToken })`
+    // so Hosted PDP, Sidecar, and CLI Router execute a single identical policy evaluation path.
     return {
-      evalSnapshot,
+      evalSnapshot: snapshot,
       agentId: inboundIdentity.agentId,
-      callerSub: inboundIdentity.callerSub,
-      callerScopes: inboundIdentity.callerScopes,
-      agentTokenSignal: effectiveAgentTokenSignal,
+      modeAAgentId: null,
+      callerSub: "",
+      callerScopes: [],
+      agentTokenSignal,
+      modeDToken: inboundIdentity.modeDToken,
     };
   }
 
@@ -480,6 +471,58 @@ export class VirtualMcpRouterEngine {
     };
   }
 
+  private async authorizeNonToolTargetAccess(params: {
+    targetSlug: string;
+    method: string;
+    agentId?: string;
+    agentToken?: string | null;
+    inboundIdentity?: VerifiedInboundWagIdentity | null;
+  }): Promise<{ allowed: boolean; evaluation: EvaluatePolicyResult; effectiveAgentId: string }> {
+    const snapshot = this.snapshotManager.getSnapshot();
+    if (!snapshot) {
+      throw new Error("pdp_snapshot_unavailable: fail-closed");
+    }
+    const rawAgentTokenSignal = await this.verifyAgentToken(params.agentToken);
+    const {
+      evalSnapshot,
+      agentId,
+      modeAAgentId,
+      callerSub,
+      callerScopes,
+      agentTokenSignal,
+      modeDToken,
+    } = this.prepareInboundEvaluationContext({
+      snapshot,
+      requestedAgentId: params.agentId ?? this.defaultAgentId,
+      inboundIdentity: params.inboundIdentity,
+      agentTokenSignal: rawAgentTokenSignal,
+    });
+
+    const evaluation = this.applyModeDAttribution(
+      evaluatePolicy({
+        snapshot: evalSnapshot,
+        callerSub,
+        callerScopes,
+        targetSlug: params.targetSlug,
+        requestedTool: null,
+        modeAAgentId,
+        agentToken: agentTokenSignal,
+        modeDToken,
+      }),
+      params.inboundIdentity,
+    );
+
+    this.auditBatcher.enqueue({
+      result: evaluation,
+      targetSlug: params.targetSlug,
+      requestedTool: params.method,
+    });
+
+    const allowed =
+      evaluation.decision === "allow" && evaluation.effective_mode !== "none";
+    return { allowed, evaluation, effectiveAgentId: agentId };
+  }
+
   async listTools(options: {
     agentId?: string;
     targetSlug?: string;
@@ -492,13 +535,20 @@ export class VirtualMcpRouterEngine {
       throw new Error("pdp_snapshot_unavailable: fail-closed");
     }
     const rawAgentTokenSignal = await this.verifyAgentToken(options.agentToken);
-    const { evalSnapshot, agentId, callerSub, callerScopes, agentTokenSignal } =
-      this.prepareInboundEvaluationContext({
-        snapshot,
-        requestedAgentId: options.agentId ?? this.defaultAgentId,
-        inboundIdentity: options.inboundIdentity,
-        agentTokenSignal: rawAgentTokenSignal,
-      });
+    const {
+      evalSnapshot,
+      agentId,
+      modeAAgentId,
+      callerSub,
+      callerScopes,
+      agentTokenSignal,
+      modeDToken,
+    } = this.prepareInboundEvaluationContext({
+      snapshot,
+      requestedAgentId: options.agentId ?? this.defaultAgentId,
+      inboundIdentity: options.inboundIdentity,
+      agentTokenSignal: rawAgentTokenSignal,
+    });
 
     const targetSlugs = options.targetSlug
       ? [options.targetSlug]
@@ -521,7 +571,7 @@ export class VirtualMcpRouterEngine {
       targetSlugs.map(async (targetSlug) => {
         try {
           const upstreamTools = await withTimeout(
-            this.upstream.listTools(targetSlug),
+            this.upstream.listTools(targetSlug, false, agentId),
             TARGET_LIST_TIMEOUT_MS,
             `tools/list (${targetSlug})`,
           );
@@ -554,8 +604,9 @@ export class VirtualMcpRouterEngine {
           callerSub,
           callerScopes,
           targetSlug,
-          modeAAgentId: agentId,
+          modeAAgentId,
           agentToken: agentTokenSignal,
+          modeDToken,
         }),
         options.inboundIdentity,
       );
@@ -567,9 +618,14 @@ export class VirtualMcpRouterEngine {
           .map((t) => t.tool_name),
       );
 
-      // In shadow (monitor) mode, expose all upstream tools so agents operate normally while observing.
-      const monitorMode = isRuleMonitorMode(snapshot, evaluation, targetSlug, this.modeOverride);
-      const filtered = monitorMode
+      // In shadow (monitor) mode, expose upstream tools ONLY when `evaluatePolicy()` allowed
+      // access under a monitor-mode layer (NEVER when a hard deny or enforce ceiling blocked it).
+      const exposeMonitorAll =
+        evaluation.decision === "allow" &&
+        evaluation.effective_mode !== "none" &&
+        (isEvaluatePolicyShadowMonitorAllow(evaluation) ||
+          snapshot.org.mode === "monitor");
+      const filtered = exposeMonitorAll
         ? {
             tools: item.upstreamTools,
             total_tools: item.upstreamTools.length,
@@ -751,13 +807,20 @@ export class VirtualMcpRouterEngine {
     }
 
     const rawAgentTokenSignal = await this.verifyAgentToken(params.agentToken);
-    const { evalSnapshot, agentId, callerSub, callerScopes, agentTokenSignal } =
-      this.prepareInboundEvaluationContext({
-        snapshot,
-        requestedAgentId: params.agentId ?? this.defaultAgentId,
-        inboundIdentity: params.inboundIdentity,
-        agentTokenSignal: rawAgentTokenSignal,
-      });
+    const {
+      evalSnapshot,
+      agentId,
+      modeAAgentId,
+      callerSub,
+      callerScopes,
+      agentTokenSignal,
+      modeDToken,
+    } = this.prepareInboundEvaluationContext({
+      snapshot,
+      requestedAgentId: params.agentId ?? this.defaultAgentId,
+      inboundIdentity: params.inboundIdentity,
+      agentTokenSignal: rawAgentTokenSignal,
+    });
     const { targetSlug, toolName } = resolved;
 
     // Lazily hydrate local target tool catalog if client invoked tools/call before tools/list.
@@ -770,7 +833,7 @@ export class VirtualMcpRouterEngine {
     ) {
       try {
         const liveTools = await withTimeout(
-          this.upstream.listTools(targetSlug),
+          this.upstream.listTools(targetSlug, false, agentId),
           TARGET_LIST_TIMEOUT_MS,
           `tools/list (${targetSlug})`,
         );
@@ -811,14 +874,14 @@ export class VirtualMcpRouterEngine {
         requestedTool: toolName,
         requestedToolArguments: toolArgs,
         argsHash,
-        modeAAgentId: agentId,
+        modeAAgentId,
         agentToken: agentTokenSignal,
+        modeDToken,
         stepupToken: stepupTokenSignal,
       }),
       params.inboundIdentity,
     );
 
-    const shadowMonitor = isRuleMonitorMode(snapshot, evaluation, targetSlug, this.modeOverride);
     const isWrite = this.resolveEffectiveIsWrite(
       snapshot,
       targetSlug,
@@ -830,8 +893,7 @@ export class VirtualMcpRouterEngine {
     if (
       isWrite &&
       (evaluation.decision === "allow" ||
-        evaluation.reason_code === "stepup_required" ||
-        shadowMonitor)
+        evaluation.reason_code === "stepup_required")
     ) {
       const writeCheck = this.circuitBreaker.checkWriteLimit(agentId, rateLimits);
       if (!writeCheck.allowed) {
@@ -848,7 +910,6 @@ export class VirtualMcpRouterEngine {
     }
 
     if (
-      !shadowMonitor &&
       evaluation.decision === "deny" &&
       evaluation.reason_code === "stepup_required"
     ) {
@@ -915,8 +976,9 @@ export class VirtualMcpRouterEngine {
               requestedTool: toolName,
               requestedToolArguments: toolArgs,
               argsHash,
-              modeAAgentId: agentId,
+              modeAAgentId,
               agentToken: agentTokenSignal,
+              modeDToken,
               stepupToken: stepupTokenSignal,
             }),
             params.inboundIdentity,
@@ -1038,8 +1100,9 @@ export class VirtualMcpRouterEngine {
               requestedTool: toolName,
               requestedToolArguments: toolArgs,
               argsHash,
-              modeAAgentId: agentId,
+              modeAAgentId,
               agentToken: agentTokenSignal,
+              modeDToken,
               stepupToken: stepupTokenSignal,
             }),
             params.inboundIdentity,
@@ -1068,14 +1131,7 @@ export class VirtualMcpRouterEngine {
       }
     }
 
-    const evalWithShadow = evaluation as EvaluatePolicyResult & {
-      monitor_would_deny?: boolean;
-      would_deny?: boolean;
-    };
-    const isShadowWouldDeny =
-      (shadowMonitor && evaluation.decision === "deny") ||
-      evalWithShadow.monitor_would_deny === true ||
-      evalWithShadow.would_deny === true;
+    const isShadowWouldDeny = isEvaluatePolicyShadowMonitorAllow(evaluation);
 
     if (isShadowWouldDeny) {
       const reasonText = extractEvaluationReason(evaluation, snapshot, targetSlug, toolName);
@@ -1103,7 +1159,12 @@ export class VirtualMcpRouterEngine {
         decision: "allow",
         maxConsecutiveDenies: rateLimits.max_consecutive_denies,
       });
-      const upstreamResult = await this.upstream.callTool(targetSlug, toolName, toolArgs);
+      const upstreamResult = await this.upstream.callTool(
+        targetSlug,
+        toolName,
+        toolArgs,
+        agentId,
+      );
       return upstreamResult as RouterCallToolResult;
     }
 
@@ -1130,7 +1191,12 @@ export class VirtualMcpRouterEngine {
     }
 
     try {
-      const upstreamResult = await this.upstream.callTool(targetSlug, toolName, toolArgs);
+      const upstreamResult = await this.upstream.callTool(
+        targetSlug,
+        toolName,
+        toolArgs,
+        agentId,
+      );
       return upstreamResult as RouterCallToolResult;
     } catch (err) {
       if (err instanceof UpstreamReauthRequiredError) {
@@ -1159,7 +1225,13 @@ export class VirtualMcpRouterEngine {
     }
   }
 
-  async listResources(options: { targetSlug?: string; cursor?: string } = {}): Promise<{
+  async listResources(options: {
+    targetSlug?: string;
+    cursor?: string;
+    agentId?: string;
+    agentToken?: string | null;
+    inboundIdentity?: VerifiedInboundWagIdentity | null;
+  } = {}): Promise<{
     resources: Array<Record<string, unknown>>;
   }> {
     if (!this.upstream.listResources) return { resources: [] };
@@ -1167,9 +1239,19 @@ export class VirtualMcpRouterEngine {
     const all: Array<Record<string, unknown>> = [];
     await Promise.all(
       slugs.map(async (slug) => {
+        const auth = await this.authorizeNonToolTargetAccess({
+          targetSlug: slug,
+          method: "resources/list",
+          agentId: options.agentId,
+          agentToken: options.agentToken,
+          inboundIdentity: options.inboundIdentity,
+        });
+        if (!auth.allowed) {
+          return;
+        }
         try {
           const res = await withTimeout(
-            this.upstream.listResources!(slug, options.cursor),
+            this.upstream.listResources!(slug, options.cursor, auth.effectiveAgentId),
             TARGET_LIST_TIMEOUT_MS,
             `resources/list (${slug})`,
           );
@@ -1187,7 +1269,13 @@ export class VirtualMcpRouterEngine {
     return { resources: all };
   }
 
-  async listResourceTemplates(options: { targetSlug?: string; cursor?: string } = {}): Promise<{
+  async listResourceTemplates(options: {
+    targetSlug?: string;
+    cursor?: string;
+    agentId?: string;
+    agentToken?: string | null;
+    inboundIdentity?: VerifiedInboundWagIdentity | null;
+  } = {}): Promise<{
     resourceTemplates: Array<Record<string, unknown>>;
   }> {
     if (!this.upstream.listResourceTemplates) return { resourceTemplates: [] };
@@ -1195,9 +1283,19 @@ export class VirtualMcpRouterEngine {
     const all: Array<Record<string, unknown>> = [];
     await Promise.all(
       slugs.map(async (slug) => {
+        const auth = await this.authorizeNonToolTargetAccess({
+          targetSlug: slug,
+          method: "resources/templates/list",
+          agentId: options.agentId,
+          agentToken: options.agentToken,
+          inboundIdentity: options.inboundIdentity,
+        });
+        if (!auth.allowed) {
+          return;
+        }
         try {
           const res = await withTimeout(
-            this.upstream.listResourceTemplates!(slug, options.cursor),
+            this.upstream.listResourceTemplates!(slug, options.cursor, auth.effectiveAgentId),
             TARGET_LIST_TIMEOUT_MS,
             `resources/templates/list (${slug})`,
           );
@@ -1213,34 +1311,66 @@ export class VirtualMcpRouterEngine {
   async readResource(params: {
     uri: string;
     targetSlug?: string;
+    agentId?: string;
+    agentToken?: string | null;
+    inboundIdentity?: VerifiedInboundWagIdentity | null;
   }): Promise<{ contents: Array<Record<string, unknown>> }> {
     if (!this.upstream.readResource) {
       throw new Error("Upstream resource reading is not supported.");
     }
     const mappedSlug = params.targetSlug ?? this.resourceTargetMap.get(params.uri);
     if (mappedSlug) {
-      return this.upstream.readResource(mappedSlug, params.uri);
+      const auth = await this.authorizeNonToolTargetAccess({
+        targetSlug: mappedSlug,
+        method: "resources/read",
+        agentId: params.agentId,
+        agentToken: params.agentToken,
+        inboundIdentity: params.inboundIdentity,
+      });
+      if (!auth.allowed) {
+        throw new Error(
+          `Forbidden: resource access denied on target '${mappedSlug}' (${auth.evaluation.reason_code}).`,
+        );
+      }
+      return this.upstream.readResource(mappedSlug, params.uri, auth.effectiveAgentId);
     }
     const slugs = this.upstream.getTargetSlugs();
-    if (slugs.length === 1 && slugs[0]) {
-      return this.upstream.readResource(slugs[0], params.uri);
-    }
+    let authorizedCount = 0;
+    let lastDenyCode = "access_denied";
     for (const slug of slugs) {
+      const auth = await this.authorizeNonToolTargetAccess({
+        targetSlug: slug,
+        method: "resources/read",
+        agentId: params.agentId,
+        agentToken: params.agentToken,
+        inboundIdentity: params.inboundIdentity,
+      });
+      if (!auth.allowed) {
+        lastDenyCode = auth.evaluation.reason_code;
+        continue;
+      }
+      authorizedCount += 1;
       try {
-        const res = await this.upstream.readResource(slug, params.uri);
+        const res = await this.upstream.readResource(slug, params.uri, auth.effectiveAgentId);
         this.resourceTargetMap.set(params.uri, slug);
         return res;
       } catch {
-        // Try next upstream target.
+        // Try next authorized upstream target.
       }
     }
-    throw new Error("Resource not found on any active MCP target: " + params.uri);
+    if (authorizedCount === 0) {
+      throw new Error(`Forbidden: resource access denied (${lastDenyCode}).`);
+    }
+    throw new Error("Resource not found on any authorized MCP target: " + params.uri);
   }
 
   async listPrompts(options: {
     targetSlug?: string;
     prefixPrompts?: boolean;
     cursor?: string;
+    agentId?: string;
+    agentToken?: string | null;
+    inboundIdentity?: VerifiedInboundWagIdentity | null;
   } = {}): Promise<{ prompts: Array<Record<string, unknown>> }> {
     if (!this.upstream.listPrompts) return { prompts: [] };
     const slugs = options.targetSlug ? [options.targetSlug] : this.upstream.getTargetSlugs();
@@ -1251,9 +1381,19 @@ export class VirtualMcpRouterEngine {
     const all: Array<Record<string, unknown>> = [];
     await Promise.all(
       slugs.map(async (slug) => {
+        const auth = await this.authorizeNonToolTargetAccess({
+          targetSlug: slug,
+          method: "prompts/list",
+          agentId: options.agentId,
+          agentToken: options.agentToken,
+          inboundIdentity: options.inboundIdentity,
+        });
+        if (!auth.allowed) {
+          return;
+        }
         try {
           const res = await withTimeout(
-            this.upstream.listPrompts!(slug, options.cursor),
+            this.upstream.listPrompts!(slug, options.cursor, auth.effectiveAgentId),
             TARGET_LIST_TIMEOUT_MS,
             `prompts/list (${slug})`,
           );
@@ -1276,33 +1416,68 @@ export class VirtualMcpRouterEngine {
     name: string;
     arguments?: Record<string, string>;
     targetSlug?: string;
+    agentId?: string;
+    agentToken?: string | null;
+    inboundIdentity?: VerifiedInboundWagIdentity | null;
   }): Promise<{ description?: string; messages: Array<Record<string, unknown>> }> {
     if (!this.upstream.getPrompt) {
       throw new Error("Upstream prompt retrieval is not supported.");
     }
+    let resolvedSlug: string | null = null;
+    let resolvedName: string = params.name;
+
     if (params.targetSlug) {
+      resolvedSlug = params.targetSlug;
       const prefix = params.targetSlug + "__";
-      const promptName = params.name.startsWith(prefix)
+      resolvedName = params.name.startsWith(prefix)
         ? params.name.slice(prefix.length)
         : params.name;
-      return this.upstream.getPrompt(params.targetSlug, promptName, params.arguments);
-    }
-    const mapped = this.exposedPromptMap.get(params.name);
-    if (mapped) {
-      return this.upstream.getPrompt(mapped.targetSlug, mapped.promptName, params.arguments);
-    }
-    const sep = params.name.indexOf("__");
-    if (sep > 0) {
-      const maybeSlug = params.name.slice(0, sep);
-      const maybeName = params.name.slice(sep + 2);
-      if (this.upstream.getTargetSlugs().includes(maybeSlug) && maybeName) {
-        return this.upstream.getPrompt(maybeSlug, maybeName, params.arguments);
+    } else {
+      const mapped = this.exposedPromptMap.get(params.name);
+      if (mapped) {
+        resolvedSlug = mapped.targetSlug;
+        resolvedName = mapped.promptName;
+      } else {
+        const sep = params.name.indexOf("__");
+        if (sep > 0) {
+          const maybeSlug = params.name.slice(0, sep);
+          const maybeName = params.name.slice(sep + 2);
+          if (this.upstream.getTargetSlugs().includes(maybeSlug) && maybeName) {
+            resolvedSlug = maybeSlug;
+            resolvedName = maybeName;
+          }
+        }
+        if (!resolvedSlug) {
+          const slugs = this.upstream.getTargetSlugs();
+          if (slugs.length === 1 && slugs[0]) {
+            resolvedSlug = slugs[0];
+          }
+        }
       }
     }
-    const slugs = this.upstream.getTargetSlugs();
-    if (slugs.length === 1 && slugs[0]) {
-      return this.upstream.getPrompt(slugs[0], params.name, params.arguments);
+
+    if (!resolvedSlug) {
+      throw new Error("Could not map prompt '" + params.name + "' to an active MCP target.");
     }
-    throw new Error("Could not map prompt '" + params.name + "' to an active MCP target.");
+
+    const auth = await this.authorizeNonToolTargetAccess({
+      targetSlug: resolvedSlug,
+      method: "prompts/get",
+      agentId: params.agentId,
+      agentToken: params.agentToken,
+      inboundIdentity: params.inboundIdentity,
+    });
+    if (!auth.allowed) {
+      throw new Error(
+        `Forbidden: prompt access denied on target '${resolvedSlug}' (${auth.evaluation.reason_code}).`,
+      );
+    }
+
+    return this.upstream.getPrompt(
+      resolvedSlug,
+      resolvedName,
+      params.arguments,
+      auth.effectiveAgentId,
+    );
   }
 }

@@ -30,7 +30,7 @@ import {
 } from "./exit-codes.js";
 import { printCliError } from "./output.js";
 
-const CLI_VERSION = "0.4.0";
+const CLI_VERSION = "0.4.1";
 
 function printRootHelp(): void {
   process.stdout.write([

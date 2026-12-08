@@ -84,6 +84,8 @@ export interface McpHttpProbeMetadata {
   supportsDcr: boolean;
   /** Authorization server advertises SEP-991 CIMD (client_id_metadata_document_supported). */
   supportsCimd: boolean;
+  /** Authorization server advertises Workload Authorization Grant (WAG) (`urn:ietf:params:oauth:grant-profile:wag`). */
+  supportsWag?: boolean;
   /** Connect + tools/list latency in milliseconds. */
   introspectLatencyMs: number | null;
   /** True when tools/list or MCP access succeeded without authentication. */
@@ -211,6 +213,7 @@ export interface McpProbeSummary {
   supportsPkceS256?: boolean;
   supportsDcr?: boolean;
   supportsCimd?: boolean;
+  supportsWag?: boolean;
   latencyMs?: number | null;
   cleanShutdown?: boolean;
 }

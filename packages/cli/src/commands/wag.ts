@@ -1,5 +1,11 @@
+import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
+import {
+  TOKEN_EXCHANGE_GRANT_TYPE,
+  WAG_TOKEN_TYPE,
+} from "@agentregistrar/shared/constants/wag";
 import { OrgApiClient, type GlobalCliOptions } from "../client.js";
+import { resolveCliSettings } from "../config.js";
 import {
   CliError,
   EXIT_AUTH,
@@ -42,6 +48,13 @@ interface OrgWagIssuerResponse {
   active_key: WagIssuerKeySummaryResponse | null;
   keys: WagIssuerKeySummaryResponse[];
   recent_issuance_count_24h: number;
+  wag_usage?: {
+    trusted_issuers_count: number;
+    max_trusted_issuers: number | null;
+    monthly_wag_exchanges: number;
+    max_monthly_wag_exchanges: number | null;
+    plan_key: string;
+  };
   recent_events: Array<{
     id: string;
     agent_id: string;
@@ -71,6 +84,9 @@ interface TrustedWorkloadIssuerResponse {
   default_team_id: string;
   default_steward_human_id: string;
   allowed_scopes: string[];
+  allow_outbound_wag?: boolean;
+  allowed_outbound_audiences?: string[];
+  allowed_outbound_scopes?: string[];
   auto_provision_agents: boolean;
   max_auto_agents: number;
   claim_team_map: Record<string, string>;
@@ -85,15 +101,20 @@ function printWagHelp(): void {
     [
       "Usage:",
       "  agentregistrar wag info [--json]",
-      "  agentregistrar wag mint --aud <as_issuer> [--resource <rs>] [--scope <scopes>] [--aud-tenant <id>] [--agent <id>] [--token <tok>] [--json]",
-      "  agentregistrar wag exchange --resource <mcp_url> [--aud <as_issuer>] [--scope <scopes>] [--aud-tenant <id>] [--agent <id>] [--token <tok>] [--header] [--json]",
-      "  agentregistrar wag issuers <list|add|remove|test> [options]",
+      "  agentregistrar wag rotate-key [--yes] [--json]",
+      "  agentregistrar wag revoke-key <kid> [--yes] [--json]",
+      "  agentregistrar wag mint --aud <as_issuer> [--resource <rs>] [--scope <scopes>] [--aud-tenant <id>] [--agent <id>] [--token <tok> | --token-stdin] [--json]",
+      "  agentregistrar wag exchange --resource <mcp_url> [--aud <as_issuer>] [--scope <scopes>] [--aud-tenant <id>] [--agent <id>] [--token <tok> | --token-stdin] [--header] [--json]",
+      "  agentregistrar wag exchange --subject-token <external_wag> --audience <target_as> [--resource <rs>] [--scope <scopes>] [--header] [--json]",
+      "  agentregistrar wag issuers <list|add|update|remove|test> [options]",
       "",
       "Subcommands:",
-      "  info       Show active org's WAG Issuer URL, OIDC Discovery URL, JWKS URL, and active kid",
-      "  mint       Mint a 45s oauth-wag+jwt assertion via POST /api/broker/wag",
-      "  exchange   Discover target AS (RFC 9728 + RFC 8414), mint a WAG, and exchange via RFC 7523 for a Bearer access_token",
-      "  issuers    Manage trusted external WAG Workload Identity Providers (list|add|remove|test)",
+      "  info         Show active org's WAG Issuer URL, OIDC Discovery URL, JWKS URL, active kid, and plan usage",
+      "  rotate-key   Rotate the organization's ES256 WAG signing key (previous key enters grace period)",
+      "  revoke-key   Immediately revoke an organization ES256 WAG signing key by kid",
+      "  mint         Mint a 45s oauth-wag+jwt assertion via POST /api/broker/wag",
+      "  exchange     Mint + RFC 7523 exchange against a target AS, OR 1-step RFC 8693 transitive WAG -> WAG exchange (--subject-token)",
+      "  issuers      Manage trusted external WAG Workload Identity Providers (list|add|update|remove|test)",
       "",
       "Run 'agentregistrar wag <subcommand> --help' for subcommand options.",
     ].join("\n") + "\n",
@@ -106,26 +127,78 @@ function printWagIssuersHelp(): void {
       "Usage:",
       "  agentregistrar wag issuers list [--json]",
       "  agentregistrar wag issuers add --label <name> --issuer-url <https://...> --team <team_uuid> --steward <human_uuid> [options]",
+      "  agentregistrar wag issuers update <issuer_id> [options]",
       "  agentregistrar wag issuers remove <issuer_id> [--yes] [--json]",
       "  agentregistrar wag issuers test <issuer_id> [--json]",
       "",
-      "Options (add):",
-      "  --label <name>               Display label (e.g. 'Claude Managed Agents')",
-      "  --issuer-url <url>           HTTPS Workload Identity Provider issuer URL",
-      "  --team <uuid>                Default team UUID (alias: --default-team-id)",
-      "  --steward <uuid>             Accountable steward human UUID (alias: --default-steward-human-id)",
-      "  --profile <wag|claude_tag>   Issuer verification profile (default: wag)",
-      "  --jwks-uri <url>             Optional explicit JWKS URI override",
-      "  --tenant-claim <name=value>  Required tenant claim binding (e.g. tenant=org_123)",
-      "  --tenant-claim-name <name>   Tenant claim name (paired with --tenant-claim-value)",
-      "  --tenant-claim-value <val>   Tenant claim value (paired with --tenant-claim-name)",
-      "  --subject-prefix <prefix>    Optional required subject prefix (e.g. wimse://...)",
-      "  --aud-tenant <id>            Optional required aud_tenant claim value",
-      "  --scopes <csv>               Allowed scopes (comma-separated, e.g. mcp:tools,inbox:read)",
-      "  --no-auto-provision          Disable JIT auto-provisioning for unseen external agents",
-      "  --max-auto-agents <n>        Max auto-provisioned agents (0..10000, default: 50)",
-      "  --json                       Machine-readable JSON output",
+      "Options (add / update):",
+      "  --label <name>                     Display label (e.g. 'Claude Managed Agents')",
+      "  --issuer-url <url>                 HTTPS Workload Identity Provider issuer URL (add only)",
+      "  --team <uuid>                      Default team UUID (alias: --default-team-id)",
+      "  --steward <uuid>                   Accountable steward human UUID (alias: --default-steward-human-id)",
+      "  --profile <wag|claude_tag>         Issuer verification profile (default: wag)",
+      "  --status <active|disabled>         Issuer status (update only)",
+      "  --jwks-uri <url>                   Optional explicit JWKS URI override",
+      "  --tenant-claim <name=value>        Required tenant claim binding (e.g. tenant=org_123)",
+      "  --tenant-claim-name <name>         Tenant claim name (paired with --tenant-claim-value)",
+      "  --tenant-claim-value <val>         Tenant claim value (paired with --tenant-claim-name)",
+      "  --subject-prefix <prefix>          Optional required subject prefix (e.g. wimse://...)",
+      "  --aud-tenant <id>                  Optional required aud_tenant claim value",
+      "  --scopes <csv>                     Allowed scopes (comma-separated, e.g. mcp:tools,inbox:read)",
+      "  --claim-team-map <key=team_uuid>   Repeatable claim-to-team mapping (e.g. workspace:eng=<uuid>)",
+      "  --no-auto-provision                Disable JIT auto-provisioning (add)",
+      "  --auto-provision <true|false>      Enable/disable JIT auto-provisioning (update)",
+      "  --max-auto-agents <n>              Max auto-provisioned agents (0..10000, default: 50)",
+      "  --allow-outbound-wag [true|false]  Enable opt-in Transitive Federation (default: false)",
+      "  --allowed-outbound-audience <url>  Repeatable/CSV HTTPS audience allowlist for transitive outbound WAGs",
+      "  --allowed-outbound-scope <scope>   Repeatable/CSV scope allowlist for transitive outbound WAGs",
+      "  --json                             Machine-readable JSON output",
     ].join("\n") + "\n",
+  );
+}
+
+function parseMultiCsvFlag(values: readonly string[] | undefined): string[] | undefined {
+  if (!values || values.length === 0) return undefined;
+  const out: string[] = [];
+  for (const raw of values) {
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed) out.push(trimmed);
+    }
+  }
+  return Array.from(new Set(out));
+}
+
+function parseKeyValuePairs(
+  values: readonly string[] | undefined,
+  flagName: string,
+): Record<string, string> | undefined {
+  if (!values || values.length === 0) return undefined;
+  const out: Record<string, string> = {};
+  for (const raw of values) {
+    const trimmed = raw.trim();
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0 || eq === trimmed.length - 1) {
+      throw new CliError(
+        EXIT_USAGE,
+        "invalid_arguments",
+        `Invalid ${flagName} '${raw}'. Expected key=value.`,
+      );
+    }
+    out[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
+  }
+  return out;
+}
+
+function parseOptionalBoolString(raw: string | undefined, flagName: string): boolean | undefined {
+  if (raw === undefined) return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (lower === "true" || lower === "1" || lower === "yes") return true;
+  if (lower === "false" || lower === "0" || lower === "no") return false;
+  throw new CliError(
+    EXIT_USAGE,
+    "invalid_arguments",
+    `${flagName} must be 'true' or 'false'.`,
   );
 }
 
@@ -215,8 +288,120 @@ async function runWagInfo(
           ["AS Issuer URL", info.as_issuer_url],
           ["Token Endpoint", info.token_endpoint],
           ["WAG Issuances (24h)", String(info.recent_issuance_count_24h)],
+          ...(info.wag_usage
+            ? [
+                ["Plan Tier", info.wag_usage.plan_key],
+                [
+                  "Trusted Issuers",
+                  `${info.wag_usage.trusted_issuers_count} / ${info.wag_usage.max_trusted_issuers ?? "unlimited"}`,
+                ],
+                [
+                  "Monthly WAG Exchanges",
+                  `${info.wag_usage.monthly_wag_exchanges} / ${info.wag_usage.max_monthly_wag_exchanges ?? "unlimited"}`,
+                ],
+              ]
+            : []),
         ],
       ) + "\n",
+    );
+  }
+  return EXIT_OK;
+}
+
+async function runWagRotateKey(
+  argv: string[],
+  globals: GlobalCliOptions,
+): Promise<number> {
+  const parsed = parseArgs({
+    args: argv,
+    options: {
+      yes: { type: "boolean", short: "y", default: false },
+      json: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+    allowPositionals: false,
+  });
+  if (parsed.values.help) {
+    process.stdout.write(
+      "Usage:\n  agentregistrar wag rotate-key [--yes] [--json]\n\nRotates the organization's active ES256 WAG signing key.\n",
+    );
+    return EXIT_OK;
+  }
+
+  const json = globals.json || parsed.values.json;
+  await requireConfirmation({
+    yes: parsed.values.yes,
+    json,
+    actionDescription: "rotate the organization ES256 WAG signing key",
+  });
+
+  const client = OrgApiClient.fromGlobals(globals);
+  const res = await client.post<{
+    ok: true;
+    active_key: WagIssuerKeySummaryResponse;
+    keys: WagIssuerKeySummaryResponse[];
+  }>("/api/org/v1/wag/issuer/rotate-key", {});
+
+  if (json) {
+    printJson(res);
+  } else {
+    process.stdout.write(
+      `Rotated WAG signing key. Active kid: ${res.active_key.kid} (${res.active_key.alg}).\n`,
+    );
+  }
+  return EXIT_OK;
+}
+
+async function runWagRevokeKey(
+  argv: string[],
+  globals: GlobalCliOptions,
+): Promise<number> {
+  const parsed = parseArgs({
+    args: argv,
+    options: {
+      yes: { type: "boolean", short: "y", default: false },
+      json: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+    allowPositionals: true,
+  });
+  if (parsed.values.help) {
+    process.stdout.write(
+      "Usage:\n  agentregistrar wag revoke-key <kid> [--yes] [--json]\n\nImmediately revokes an organization ES256 WAG signing key by kid.\n",
+    );
+    return EXIT_OK;
+  }
+
+  const kid = parsed.positionals[0]?.trim();
+  if (!kid) {
+    throw new CliError(
+      EXIT_USAGE,
+      "missing_kid",
+      "Key ID (kid) is required: agentregistrar wag revoke-key <kid> [--yes]",
+    );
+  }
+  const json = globals.json || parsed.values.json;
+  await requireConfirmation({
+    yes: parsed.values.yes,
+    json,
+    actionDescription: `immediately revoke WAG signing key '${kid}'`,
+  });
+
+  const client = OrgApiClient.fromGlobals(globals);
+  const res = await client.post<{
+    ok: true;
+    revoked_key: WagIssuerKeySummaryResponse;
+    active_key: WagIssuerKeySummaryResponse | null;
+    keys: WagIssuerKeySummaryResponse[];
+  }>(`/api/org/v1/wag/keys/${encodeURIComponent(kid)}/revoke`, {});
+
+  if (json) {
+    printJson(res);
+  } else {
+    process.stdout.write(
+      `Revoked WAG signing key ${res.revoked_key.kid}.` +
+        (res.active_key ? ` Active kid: ${res.active_key.kid}.` : "") +
+        "\n",
     );
   }
   return EXIT_OK;
@@ -235,6 +420,7 @@ async function runWagMint(
       "aud-tenant": { type: "string" },
       agent: { type: "string" },
       token: { type: "string" },
+      "token-stdin": { type: "boolean", default: false },
       json: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -266,6 +452,10 @@ async function runWagMint(
     : undefined;
   const json = globals.json || parsed.values.json;
 
+  const rawToken = parsed.values["token-stdin"]
+    ? readFileSync(0, "utf8").trim()
+    : parsed.values.token?.trim();
+
   let minted: Awaited<ReturnType<typeof mintBrokerWagAssertion>>;
   try {
     minted = await mintBrokerWagAssertion({
@@ -276,7 +466,7 @@ async function runWagMint(
       agentId: parsed.values.agent?.trim(),
       apiUrl: globals.apiUrl,
       profile: globals.profile,
-      token: parsed.values.token?.trim(),
+      token: rawToken,
     });
   } catch (err) {
     mapWagAuthError(err);
@@ -302,11 +492,15 @@ async function runWagExchange(
     options: {
       resource: { type: "string" },
       aud: { type: "string" },
+      audience: { type: "string" },
+      "subject-token": { type: "string" },
+      "subject-token-stdin": { type: "boolean", default: false },
       "token-endpoint": { type: "string" },
       scope: { type: "string" },
       "aud-tenant": { type: "string" },
       agent: { type: "string" },
       token: { type: "string" },
+      "token-stdin": { type: "boolean", default: false },
       header: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
@@ -317,12 +511,106 @@ async function runWagExchange(
     process.stdout.write(
       [
         "Usage:",
-        "  agentregistrar wag exchange --resource <mcp_url> [--aud <as_issuer>] [--scope <scopes>] [--aud-tenant <id>] [--agent <id>] [--token <tok>] [--header] [--json]",
+        "  agentregistrar wag exchange --resource <mcp_url> [--aud <as_issuer>] [--scope <scopes>] [--aud-tenant <id>] [--agent <id>] [--token <tok> | --token-stdin] [--header] [--json]",
+        "  agentregistrar wag exchange --subject-token <external_wag> --audience <target_as> [--resource <rs>] [--scope <scopes>] [--header] [--json]",
         "",
-        "Discovers the target Authorization Server via RFC 9728 + RFC 8414, mints a 45s oauth-wag+jwt,",
-        "and performs an RFC 7523 jwt-bearer token exchange to return a short-lived Bearer access_token.",
+        "Standard mode: Discovers target AS (RFC 9728 + RFC 8414), mints a 45s oauth-wag+jwt, and exchanges via RFC 7523.",
+        "Transitive Federation mode (--subject-token): Performs a 1-step RFC 8693 token-exchange on Agent Registrar to mint a downstream outbound WAG.",
       ].join("\n") + "\n",
     );
+    return EXIT_OK;
+  }
+
+  const subjectToken = parsed.values["subject-token-stdin"]
+    ? readFileSync(0, "utf8").trim()
+    : parsed.values["subject-token"]?.trim();
+  const scope = parsed.values.scope?.trim() || undefined;
+  const audTenant = parsed.values["aud-tenant"]?.trim() || undefined;
+  const json = globals.json || parsed.values.json;
+
+  // 1-Step Transitive Federation mode: external WAG -> Agent Registrar -> downstream outbound WAG
+  if (subjectToken) {
+    const rawTargetAud =
+      parsed.values.audience?.trim() || parsed.values.aud?.trim();
+    if (!rawTargetAud) {
+      throw new CliError(
+        EXIT_USAGE,
+        "missing_audience",
+        "--audience <target_as> is required with --subject-token: agentregistrar wag exchange --subject-token <wag> --audience https://as.datadog.example",
+      );
+    }
+    const targetAudience = validateHttpUrl(rawTargetAud, "--audience").replace(/\/+$/, "");
+    const optionalResource = parsed.values.resource?.trim()
+      ? validateHttpUrl(parsed.values.resource, "--resource")
+      : undefined;
+    const settings = resolveCliSettings({
+      profile: globals.profile,
+      apiUrl: globals.apiUrl,
+    });
+    const brokerTokenEndpoint = `${settings.apiUrl.replace(/\/+$/, "")}/api/oauth/token`;
+    const form = new URLSearchParams({
+      grant_type: TOKEN_EXCHANGE_GRANT_TYPE,
+      subject_token: subjectToken,
+      subject_token_type: WAG_TOKEN_TYPE,
+      requested_token_type: WAG_TOKEN_TYPE,
+      audience: targetAudience,
+    });
+    if (optionalResource) form.set("resource", optionalResource);
+    if (scope) form.set("scope", scope);
+
+    const resp = await fetch(brokerTokenEndpoint, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json",
+      },
+      body: form.toString(),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const rawBody = await resp.text();
+    let bodyJson: Record<string, unknown> = {};
+    try {
+      bodyJson = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+    } catch {
+      bodyJson = {};
+    }
+    if (!resp.ok || typeof bodyJson.access_token !== "string") {
+      const errCode =
+        typeof bodyJson.error === "string"
+          ? bodyJson.error
+          : `token_exchange_http_${resp.status}`;
+      const errDesc =
+        typeof bodyJson.error_description === "string"
+          ? bodyJson.error_description
+          : `Transitive WAG token exchange failed (HTTP ${resp.status}).`;
+      throw new CliError(
+        resp.status === 401 || resp.status === 403 ? EXIT_AUTH : EXIT_ERROR,
+        errCode,
+        errDesc,
+      );
+    }
+
+    const issuedWag = bodyJson.access_token;
+    const headerLine = `Authorization: Bearer ${issuedWag}`;
+    if (json) {
+      printJson({
+        ok: true,
+        transitive: true,
+        token_endpoint: brokerTokenEndpoint,
+        audience: targetAudience,
+        ...(optionalResource ? { resource: optionalResource } : {}),
+        access_token: issuedWag,
+        issued_token_type: bodyJson.issued_token_type ?? WAG_TOKEN_TYPE,
+        token_type: bodyJson.token_type ?? "N_A",
+        expires_in: bodyJson.expires_in ?? 45,
+        ...(typeof bodyJson.scope === "string" ? { scope: bodyJson.scope } : {}),
+        ...(parsed.values.header ? { header: headerLine } : {}),
+      });
+    } else if (parsed.values.header) {
+      process.stdout.write(headerLine + "\n");
+    } else {
+      process.stdout.write(issuedWag + "\n");
+    }
     return EXIT_OK;
   }
 
@@ -331,19 +619,20 @@ async function runWagExchange(
     throw new CliError(
       EXIT_USAGE,
       "missing_resource",
-      "--resource <mcp_url> is required: agentregistrar wag exchange --resource https://mcp.example.com/mcp",
+      "--resource <mcp_url> is required (or pass --subject-token <wag> --audience <target_as> for transitive exchange).",
     );
   }
   const resourceUrl = validateHttpUrl(rawResource, "--resource");
-  const audOverride = parsed.values.aud?.trim()
-    ? validateHttpUrl(parsed.values.aud, "--aud").replace(/\/+$/, "")
+  const rawAudOverride = parsed.values.aud?.trim() || parsed.values.audience?.trim();
+  const audOverride = rawAudOverride
+    ? validateHttpUrl(rawAudOverride, "--aud").replace(/\/+$/, "")
     : undefined;
   const tokenEndpointOverride = parsed.values["token-endpoint"]?.trim()
     ? validateHttpUrl(parsed.values["token-endpoint"], "--token-endpoint")
     : undefined;
-  const scope = parsed.values.scope?.trim() || undefined;
-  const audTenant = parsed.values["aud-tenant"]?.trim() || undefined;
-  const json = globals.json || parsed.values.json;
+  const rawBrokerToken = parsed.values["token-stdin"]
+    ? readFileSync(0, "utf8").trim()
+    : parsed.values.token?.trim();
 
   let discovery: Awaited<ReturnType<typeof discoverTargetWagAuth>>;
   try {
@@ -375,7 +664,7 @@ async function runWagExchange(
       agentId: parsed.values.agent?.trim(),
       apiUrl: globals.apiUrl,
       profile: globals.profile,
-      token: parsed.values.token?.trim(),
+      token: rawBrokerToken,
     });
     exchanged = await exchangeWagForAccessToken({
       tokenEndpoint: discovery.tokenEndpoint,
@@ -447,12 +736,13 @@ async function runWagIssuers(
     } else {
       process.stdout.write(
         renderTable(
-          ["ID", "LABEL", "PROFILE", "STATUS", "KEYS", "AGENTS", "ISSUER_URL"],
+          ["ID", "LABEL", "PROFILE", "STATUS", "OUTBOUND_WAG", "KEYS", "AGENTS", "ISSUER_URL"],
           res.issuers.map((item) => [
             item.id,
             item.label,
             item.profile,
             item.status,
+            item.allow_outbound_wag ? "enabled" : "off",
             String(item.cached_jwks_key_count),
             String(item.provisioned_agents_count),
             item.issuer_url,
@@ -481,8 +771,14 @@ async function runWagIssuers(
         "subject-prefix": { type: "string" },
         "aud-tenant": { type: "string" },
         scopes: { type: "string" },
+        "claim-team-map": { type: "string", multiple: true },
         "no-auto-provision": { type: "boolean", default: false },
         "max-auto-agents": { type: "string" },
+        "allow-outbound-wag": { type: "boolean", default: false },
+        "allowed-outbound-audience": { type: "string", multiple: true },
+        "allowed-outbound-audiences": { type: "string", multiple: true },
+        "allowed-outbound-scope": { type: "string", multiple: true },
+        "allowed-outbound-scopes": { type: "string", multiple: true },
         json: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -551,6 +847,18 @@ async function runWagIssuers(
     const allowedScopes = parsed.values.scopes
       ? parseCsvList(parsed.values.scopes)
       : undefined;
+    const claimTeamMap = parseKeyValuePairs(
+      parsed.values["claim-team-map"],
+      "--claim-team-map",
+    );
+    const allowedOutboundAudiences = parseMultiCsvFlag([
+      ...(parsed.values["allowed-outbound-audience"] ?? []),
+      ...(parsed.values["allowed-outbound-audiences"] ?? []),
+    ]);
+    const allowedOutboundScopes = parseMultiCsvFlag([
+      ...(parsed.values["allowed-outbound-scope"] ?? []),
+      ...(parsed.values["allowed-outbound-scopes"] ?? []),
+    ]);
 
     const payload: Record<string, unknown> = {
       label,
@@ -573,7 +881,15 @@ async function runWagIssuers(
       ...(allowedScopes && allowedScopes.length > 0
         ? { allowed_scopes: allowedScopes }
         : {}),
+      ...(claimTeamMap ? { claim_team_map: claimTeamMap } : {}),
       ...(maxAutoAgents !== undefined ? { max_auto_agents: maxAutoAgents } : {}),
+      ...(parsed.values["allow-outbound-wag"] ? { allow_outbound_wag: true } : {}),
+      ...(allowedOutboundAudiences && allowedOutboundAudiences.length > 0
+        ? { allowed_outbound_audiences: allowedOutboundAudiences }
+        : {}),
+      ...(allowedOutboundScopes && allowedOutboundScopes.length > 0
+        ? { allowed_outbound_scopes: allowedOutboundScopes }
+        : {}),
     };
 
     const json = globals.json || parsed.values.json;
@@ -598,6 +914,181 @@ async function runWagIssuers(
             ["Default Team", res.issuer.default_team_id],
             ["Default Steward", res.issuer.default_steward_human_id],
             ["Auto-Provision", res.issuer.auto_provision_agents ? "yes" : "no"],
+            ["Outbound WAG", res.issuer.allow_outbound_wag ? "enabled" : "off"],
+          ],
+        ) + "\n",
+      );
+    }
+    return EXIT_OK;
+  }
+
+  if (sub === "update") {
+    const parsed = parseArgs({
+      args: rest,
+      options: {
+        label: { type: "string" },
+        status: { type: "string" },
+        team: { type: "string" },
+        "default-team-id": { type: "string" },
+        steward: { type: "string" },
+        "default-steward-human-id": { type: "string" },
+        "jwks-uri": { type: "string" },
+        "tenant-claim": { type: "string" },
+        "tenant-claim-name": { type: "string" },
+        "tenant-claim-value": { type: "string" },
+        "subject-prefix": { type: "string" },
+        "aud-tenant": { type: "string" },
+        scopes: { type: "string" },
+        "claim-team-map": { type: "string", multiple: true },
+        "auto-provision": { type: "string" },
+        "max-auto-agents": { type: "string" },
+        "allow-outbound-wag": { type: "string" },
+        "allowed-outbound-audience": { type: "string", multiple: true },
+        "allowed-outbound-audiences": { type: "string", multiple: true },
+        "allowed-outbound-scope": { type: "string", multiple: true },
+        "allowed-outbound-scopes": { type: "string", multiple: true },
+        json: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+      allowPositionals: true,
+    });
+    if (parsed.values.help) {
+      printWagIssuersHelp();
+      return EXIT_OK;
+    }
+
+    const issuerId = parsed.positionals[0]?.trim();
+    if (!issuerId) {
+      throw new CliError(
+        EXIT_USAGE,
+        "missing_issuer_id",
+        "Trusted issuer ID is required: agentregistrar wag issuers update <issuer_id> [options]",
+      );
+    }
+
+    const payload: Record<string, unknown> = {};
+    if (parsed.values.label?.trim()) payload.label = parsed.values.label.trim();
+    if (parsed.values.status?.trim()) {
+      const s = parsed.values.status.trim().toLowerCase();
+      if (s !== "active" && s !== "disabled") {
+        throw new CliError(EXIT_USAGE, "invalid_status", "--status must be 'active' or 'disabled'.");
+      }
+      payload.status = s;
+    }
+    const defaultTeamId =
+      parsed.values.team?.trim() || parsed.values["default-team-id"]?.trim();
+    if (defaultTeamId) payload.default_team_id = defaultTeamId;
+    const defaultSteward =
+      parsed.values.steward?.trim() || parsed.values["default-steward-human-id"]?.trim();
+    if (defaultSteward) payload.default_steward_human_id = defaultSteward;
+    if (parsed.values["jwks-uri"] !== undefined) {
+      payload.jwks_uri = parsed.values["jwks-uri"].trim() || null;
+    }
+    if (parsed.values["tenant-claim"]?.trim()) {
+      const rawPair = parsed.values["tenant-claim"].trim();
+      const eq = rawPair.indexOf("=");
+      if (eq <= 0 || eq === rawPair.length - 1) {
+        throw new CliError(
+          EXIT_USAGE,
+          "invalid_tenant_claim",
+          `Invalid --tenant-claim '${rawPair}'. Expected name=value.`,
+        );
+      }
+      payload.tenant_claim_name = rawPair.slice(0, eq).trim();
+      payload.tenant_claim_value = rawPair.slice(eq + 1).trim();
+    } else {
+      if (parsed.values["tenant-claim-name"] !== undefined) {
+        payload.tenant_claim_name = parsed.values["tenant-claim-name"].trim() || null;
+      }
+      if (parsed.values["tenant-claim-value"] !== undefined) {
+        payload.tenant_claim_value = parsed.values["tenant-claim-value"].trim() || null;
+      }
+    }
+    if (parsed.values["subject-prefix"] !== undefined) {
+      payload.subject_prefix = parsed.values["subject-prefix"].trim() || null;
+    }
+    if (parsed.values["aud-tenant"] !== undefined) {
+      payload.expected_aud_tenant = parsed.values["aud-tenant"].trim() || null;
+    }
+    if (parsed.values.scopes !== undefined) {
+      payload.allowed_scopes = parseCsvList(parsed.values.scopes) ?? [];
+    }
+    const claimTeamMap = parseKeyValuePairs(
+      parsed.values["claim-team-map"],
+      "--claim-team-map",
+    );
+    if (claimTeamMap) payload.claim_team_map = claimTeamMap;
+    const autoProv = parseOptionalBoolString(
+      parsed.values["auto-provision"],
+      "--auto-provision",
+    );
+    if (autoProv !== undefined) payload.auto_provision_agents = autoProv;
+    if (parsed.values["max-auto-agents"] !== undefined) {
+      const n = Number(parsed.values["max-auto-agents"].trim());
+      if (!Number.isInteger(n) || n < 0 || n > 10_000) {
+        throw new CliError(
+          EXIT_USAGE,
+          "invalid_max_auto_agents",
+          "--max-auto-agents must be an integer between 0 and 10000.",
+        );
+      }
+      payload.max_auto_agents = n;
+    }
+    const allowOutbound = parseOptionalBoolString(
+      parsed.values["allow-outbound-wag"],
+      "--allow-outbound-wag",
+    );
+    if (allowOutbound !== undefined) payload.allow_outbound_wag = allowOutbound;
+    const allowedOutboundAudiences = parseMultiCsvFlag([
+      ...(parsed.values["allowed-outbound-audience"] ?? []),
+      ...(parsed.values["allowed-outbound-audiences"] ?? []),
+    ]);
+    if (allowedOutboundAudiences !== undefined) {
+      payload.allowed_outbound_audiences = allowedOutboundAudiences;
+    }
+    const allowedOutboundScopes = parseMultiCsvFlag([
+      ...(parsed.values["allowed-outbound-scope"] ?? []),
+      ...(parsed.values["allowed-outbound-scopes"] ?? []),
+    ]);
+    if (allowedOutboundScopes !== undefined) {
+      payload.allowed_outbound_scopes = allowedOutboundScopes;
+    }
+
+    if (Object.keys(payload).length === 0) {
+      throw new CliError(
+        EXIT_USAGE,
+        "invalid_arguments",
+        "Provide at least one field to update.",
+      );
+    }
+
+    const json = globals.json || parsed.values.json;
+    const client = OrgApiClient.fromGlobals(globals);
+    const res = await client.patch<{
+      ok: true;
+      issuer: TrustedWorkloadIssuerResponse;
+    }>(`/api/org/v1/wag/trusted-issuers/${encodeURIComponent(issuerId)}`, payload);
+
+    if (json) {
+      printJson(res);
+    } else {
+      process.stdout.write(
+        renderTable(
+          ["FIELD", "VALUE"],
+          [
+            ["ID", res.issuer.id],
+            ["Label", res.issuer.label],
+            ["Status", res.issuer.status],
+            ["Auto-Provision", res.issuer.auto_provision_agents ? "yes" : "no"],
+            ["Outbound WAG", res.issuer.allow_outbound_wag ? "enabled" : "off"],
+            [
+              "Outbound Audiences",
+              (res.issuer.allowed_outbound_audiences ?? []).join(", ") || "-",
+            ],
+            [
+              "Outbound Scopes",
+              (res.issuer.allowed_outbound_scopes ?? []).join(", ") || "-",
+            ],
           ],
         ) + "\n",
       );
@@ -730,6 +1221,12 @@ export async function runWagCommand(
 
   if (sub === "info") {
     return runWagInfo(rest, globals);
+  }
+  if (sub === "rotate-key") {
+    return runWagRotateKey(rest, globals);
+  }
+  if (sub === "revoke-key") {
+    return runWagRevokeKey(rest, globals);
   }
   if (sub === "mint") {
     return runWagMint(rest, globals);
