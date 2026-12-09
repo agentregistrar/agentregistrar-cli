@@ -1,10 +1,11 @@
 /**
- * Pure-TS deterministic MCP Policy-Readiness scoring engine (scoring rules v2.0).
+ * Pure-TS deterministic MCP Policy-Readiness scoring engine (scoring rules v3.0).
  * Zero Node, DB, or HTTP dependencies.
  */
 
 import { detectArgvSecrets, slugifyServerName } from "./parser";
 import type {
+  McpHttpProbeMetadata,
   McpProbeSummary,
   McpRawTool,
   McpScoreGrade,
@@ -18,9 +19,10 @@ import type {
   ScoreCheckSeverity,
   ToolAuditFlag,
   ToolAuditRow,
+  WagSupportStatus,
 } from "./types";
 
-export const RUBRIC_VERSION = "2.0";
+export const RUBRIC_VERSION = "3.0";
 
 /**
  * Matches MCP tool names that read/dump host environment variables, credentials,
@@ -779,7 +781,387 @@ export function computeBaselinePolicyPartition(
   };
 }
 
-function makeHeadlineFinding(params: {
+/**
+ * Evaluates Pillar 4A (Auth & Transport for Remote HTTP, 20 pts) under Rubric v3.0.
+ */
+export function evaluateHttpPillar4(params: {
+  http: McpHttpProbeMetadata;
+  effectiveWriteCount: number;
+  nonFeedbackWriteCount: number;
+}): {
+  checks: ScoreCheckResult[];
+  pointsAwarded: number;
+  probeSummary: McpProbeSummary;
+} {
+  const { http, effectiveWriteCount, nonFeedbackWriteCount } = params;
+  const p4Checks: ScoreCheckResult[] = [];
+  const isPublicReadOnly =
+    nonFeedbackWriteCount === 0 && http.allowsUnauthenticatedAccess;
+
+  const wagStatus: WagSupportStatus = isPublicReadOnly
+    ? "not_applicable"
+    : http.supportsWag
+      ? "supported"
+      : http.supportsJwtBearer
+        ? "partial_jwt_bearer"
+        : "unsupported";
+
+  const probeSummary: McpProbeSummary = {
+    transport: "http",
+    usesHttps: http.usesHttps,
+    hasOauthPrm: http.hasOauthPrm,
+    supportsPkceS256: http.supportsPkceS256,
+    supportsDcr: http.supportsDcr,
+    supportsCimd: http.supportsCimd,
+    ...(http.supportsJwtBearer !== undefined
+      ? { supportsJwtBearer: http.supportsJwtBearer }
+      : {}),
+    ...(http.supportsWag !== undefined ? { supportsWag: http.supportsWag } : {}),
+    ...(http.wagTokenEndpoint !== undefined
+      ? { wagTokenEndpoint: http.wagTokenEndpoint }
+      : {}),
+    wagStatus,
+    latencyMs: http.introspectLatencyMs,
+  };
+
+  // 4A.1 auth.https_transport (4 pts)
+  const httpsPass = http.usesHttps || http.isLocalhost;
+  p4Checks.push({
+    id: "auth.https_transport",
+    pillar: "auth_transport",
+    title: "HTTPS transport security",
+    pointsAwarded: httpsPass ? 4 : 0,
+    pointsMax: 4,
+    severity: http.usesHttps ? "pass" : http.isLocalhost ? "info" : "critical",
+    passed: httpsPass,
+    criticalFlag: !httpsPass,
+    summary: http.usesHttps
+      ? "Remote MCP endpoint enforces HTTPS."
+      : http.isLocalhost
+        ? "Localhost http:// endpoint (exempt from remote TLS requirement)."
+        : "Remote MCP endpoint uses plaintext http:// without TLS.",
+    affectedTools: [],
+    ...(!httpsPass
+      ? {
+          remediation:
+            "Serve remote Streamable HTTP MCP endpoints exclusively over https:// with valid TLS certificates.",
+        }
+      : {}),
+  });
+
+  // 4A.2 auth.oauth_prm_discovery (5 pts)
+  let prmPts: number;
+  let prmSeverity: ScoreCheckSeverity;
+  let prmCritical = false;
+  let prmSummary: string;
+  let prmRemediation: string | undefined;
+
+  if (isPublicReadOnly) {
+    prmPts = 5;
+    prmSeverity = "pass";
+    prmSummary =
+      effectiveWriteCount === 0
+        ? "Intentional public read-only MCP server with 0 write tools."
+        : "Intentional public read-only MCP server (only benign feedback submission exposed unauthenticated).";
+  } else if (http.allowsUnauthenticatedAccess && nonFeedbackWriteCount > 0) {
+    prmPts = 0;
+    prmSeverity = "critical";
+    prmCritical = true;
+    prmSummary = `Exposes ${nonFeedbackWriteCount} write tool(s) without requiring authentication (no HTTP 401 challenge).`;
+    prmRemediation =
+      "Return HTTP 401 with WWW-Authenticate Bearer resource_metadata on unauthenticated requests and publish /.well-known/oauth-protected-resource (RFC 9728).";
+  } else if (
+    http.hasOauthPrm &&
+    http.unauthenticatedStatus === 401 &&
+    http.hasResourceMetadataHeader
+  ) {
+    prmPts = 5;
+    prmSeverity = "pass";
+    prmSummary =
+      "Valid RFC 9728 /.well-known/oauth-protected-resource metadata and HTTP 401 WWW-Authenticate resource_metadata challenge verified.";
+  } else if (http.hasOauthPrm && http.unauthenticatedStatus === 401) {
+    prmPts = 4;
+    prmSeverity = "warn";
+    prmSummary =
+      "RFC 9728 OAuth Protected Resource Metadata is published, but HTTP 401 WWW-Authenticate omits resource_metadata.";
+    prmRemediation =
+      "Include resource_metadata=\"https://<host>/.well-known/oauth-protected-resource\" in the HTTP 401 WWW-Authenticate header.";
+  } else if (http.unauthenticatedStatus === 401) {
+    prmPts = 2;
+    prmSeverity = "warn";
+    prmSummary =
+      "Returns HTTP 401 for unauthenticated access (Bearer-only), without RFC 9728 OAuth Protected Resource Metadata discovery.";
+    prmRemediation =
+      "Publish /.well-known/oauth-protected-resource (RFC 9728) and advertise resource_metadata in the 401 WWW-Authenticate header for zero-manual-secret OAuth 2.1 onboarding.";
+  } else {
+    prmPts = 2;
+    prmSeverity = "warn";
+    prmSummary =
+      "Endpoint rejects unauthenticated requests, but lacks RFC 9728 OAuth Protected Resource Metadata discovery.";
+    prmRemediation =
+      "Return a standard HTTP 401 with WWW-Authenticate resource_metadata and serve /.well-known/oauth-protected-resource.";
+  }
+
+  p4Checks.push({
+    id: "auth.oauth_prm_discovery",
+    pillar: "auth_transport",
+    title: "OAuth 2.1 Protected Resource Metadata (RFC 9728)",
+    pointsAwarded: prmPts,
+    pointsMax: 5,
+    severity: prmSeverity,
+    passed: prmPts === 5,
+    criticalFlag: prmCritical,
+    summary: prmSummary,
+    affectedTools: [],
+    ...(prmRemediation ? { remediation: prmRemediation } : {}),
+  });
+
+  // 4A.3 auth.wag_support (6 pts - highest-weighted Pillar 4 check)
+  let wagPts: number;
+  let wagSeverity: ScoreCheckSeverity;
+  let wagSummary: string;
+  let wagRemediation: string | undefined;
+  let wagFixSnippet: string | undefined;
+
+  if (isPublicReadOnly) {
+    wagPts = 6;
+    wagSeverity = "pass";
+    wagSummary = "Not applicable for public read-only server (full credit).";
+  } else if (http.supportsWag) {
+    wagPts = 6;
+    wagSeverity = "pass";
+    wagSummary =
+      "Authorization server advertises headless Workload Authorization Grant (WAG) support (jwt-bearer + urn:ietf:params:oauth:grant-profile:wag + HTTPS token_endpoint).";
+  } else if (http.supportsJwtBearer) {
+    wagPts = 2;
+    wagSeverity = "warn";
+    wagSummary =
+      "Authorization server advertises RFC 7523 jwt-bearer, but omits urn:ietf:params:oauth:grant-profile:wag or a valid HTTPS token_endpoint.";
+  } else {
+    wagPts = 0;
+    wagSeverity = "warn";
+    wagSummary =
+      "Authorization server does not advertise Workload Authorization Grant (WAG) support for headless agent auth.";
+  }
+
+  if (wagPts < 6) {
+    wagRemediation =
+      "Publish urn:ietf:params:oauth:grant-type:jwt-bearer, urn:ietf:params:oauth:grant-profile:wag, and an HTTPS token_endpoint in /.well-known/oauth-authorization-server (for example via buildWagAsMetadata() from @agentregistrar/wag).";
+    wagFixSnippet = JSON.stringify(
+      {
+        grant_types_supported: ["urn:ietf:params:oauth:grant-type:jwt-bearer"],
+        authorization_grant_profiles_supported: [
+          "urn:ietf:params:oauth:grant-profile:wag",
+        ],
+        token_endpoint: "https://auth.example.com/oauth/token",
+      },
+      null,
+      2,
+    );
+  }
+
+  p4Checks.push({
+    id: "auth.wag_support",
+    pillar: "auth_transport",
+    title: "Workload Authorization Grant (WAG) headless auth",
+    pointsAwarded: wagPts,
+    pointsMax: 6,
+    severity: wagSeverity,
+    passed: wagPts === 6,
+    criticalFlag: false,
+    summary: wagSummary,
+    affectedTools: [],
+    ...(wagRemediation ? { remediation: wagRemediation } : {}),
+    ...(wagFixSnippet ? { fixSnippet: wagFixSnippet } : {}),
+  });
+
+  // 4A.4 auth.oauth_modern_flow (3 pts)
+  let flowPts: number;
+  let flowSeverity: ScoreCheckSeverity;
+  let flowSummary: string;
+  let flowRemediation: string | undefined;
+
+  if (isPublicReadOnly) {
+    flowPts = 3;
+    flowSeverity = "pass";
+    flowSummary =
+      effectiveWriteCount === 0
+        ? "Not applicable for public read-only server with 0 write tools (full credit)."
+        : "Not applicable for public read-only server (only benign feedback submission exposed unauthenticated; full credit).";
+  } else if (http.supportsWag) {
+    flowPts = 3;
+    flowSeverity = "pass";
+    const supported: string[] = ["WAG (jwt-bearer)"];
+    if (http.supportsPkceS256) supported.push("PKCE S256");
+    if (http.supportsDcr) supported.push("DCR");
+    if (http.supportsCimd) supported.push("SEP-991 CIMD");
+    flowSummary = `Authorization server supports headless WAG auth (${supported.join(" + ")}).`;
+  } else {
+    const pkcePts = http.supportsPkceS256 ? 2 : 0;
+    const regPts = http.supportsDcr || http.supportsCimd ? 1 : 0;
+    flowPts = pkcePts + regPts;
+    flowSeverity = flowPts === 3 ? "pass" : flowPts >= 2 ? "info" : "warn";
+    const supported: string[] = [];
+    if (http.supportsPkceS256) supported.push("PKCE S256");
+    if (http.supportsDcr) supported.push("DCR");
+    if (http.supportsCimd) supported.push("SEP-991 CIMD");
+    flowSummary =
+      flowPts === 3
+        ? `Authorization server supports modern browser OAuth 2.1 (${supported.join(" + ")}).`
+        : supported.length > 0
+          ? `Authorization server advertises ${supported.join(", ")} but is missing ${!http.supportsPkceS256 ? "PKCE S256" : "DCR or SEP-991 CIMD"}.`
+          : "Authorization server metadata does not advertise PKCE S256, DCR, or SEP-991 CIMD.";
+    if (flowPts < 3) {
+      flowRemediation =
+        "Advertise S256 in code_challenge_methods_supported and enable Dynamic Client Registration (registration_endpoint) or SEP-991 CIMD.";
+    }
+  }
+
+  p4Checks.push({
+    id: "auth.oauth_modern_flow",
+    pillar: "auth_transport",
+    title: "OAuth 2.1 PKCE S256 and client registration (DCR/CIMD)",
+    pointsAwarded: flowPts,
+    pointsMax: 3,
+    severity: flowSeverity,
+    passed: flowPts === 3,
+    criticalFlag: false,
+    summary: flowSummary,
+    affectedTools: [],
+    ...(flowRemediation ? { remediation: flowRemediation } : {}),
+  });
+
+  // 4A.5 auth.introspect_latency (2 pts)
+  const latency = http.introspectLatencyMs;
+  let latPts: number;
+  let latSeverity: ScoreCheckSeverity;
+  if (latency === null) {
+    latPts = 1;
+    latSeverity = "info";
+  } else if (latency < 2_000) {
+    latPts = 2;
+    latSeverity = "pass";
+  } else if (latency <= 5_000) {
+    latPts = 1;
+    latSeverity = "info";
+  } else {
+    latPts = 0;
+    latSeverity = "warn";
+  }
+  p4Checks.push({
+    id: "auth.introspect_latency",
+    pillar: "auth_transport",
+    title: "Connect and tools/list latency",
+    pointsAwarded: latPts,
+    pointsMax: 2,
+    severity: latSeverity,
+    passed: latPts === 2,
+    criticalFlag: false,
+    summary:
+      latency === null
+        ? "Connect + tools/list latency was not recorded."
+        : `Connect + tools/list completed in ${formatNumber(Math.round(latency))} ms (target < 2,000 ms).`,
+    affectedTools: [],
+    ...(latPts < 2
+      ? {
+          remediation:
+            "Cache tool catalog metadata on the server and keep MCP initialize + tools/list under 2,000 ms.",
+        }
+      : {}),
+  });
+
+  const pointsAwarded = p4Checks.reduce((acc, c) => acc + c.pointsAwarded, 0);
+  return { checks: p4Checks, pointsAwarded, probeSummary };
+}
+
+/**
+ * Re-evaluates Pillar 4A on an existing full-mode HTTP report under Rubric v3.0
+ * without altering Pillars 1-3.
+ */
+export function recomputeReportWithHttpPillar4(
+  existing: McpScoreReport,
+  http: McpHttpProbeMetadata,
+): McpScoreReport {
+  const effectiveReadCount = existing.metrics.effectiveReadTools;
+  const effectiveWriteCount = existing.metrics.effectiveWriteTools;
+  const nonFeedbackWriteCount = existing.tools.filter((row) => {
+    if (row.effectiveAccessClass !== "write") return false;
+    const isBenignFeedback =
+      effectiveReadCount > 0 &&
+      row.rawDestructiveHint !== true &&
+      PUBLIC_FEEDBACK_TOOL_PATTERN.test(normalizeIdentifierForMatching(row.name));
+    return !isBenignFeedback;
+  }).length;
+
+  const p4Eval = evaluateHttpPillar4({
+    http,
+    effectiveWriteCount,
+    nonFeedbackWriteCount,
+  });
+
+  const p1Checks = existing.pillars[0].checks;
+  const p2Checks = existing.pillars[1].checks;
+  const p3Checks = existing.pillars[2].checks;
+  const p4Checks = p4Eval.checks;
+  const allChecks = [...p1Checks, ...p2Checks, ...p3Checks, ...p4Checks];
+
+  const p1Awarded = existing.pillars[0].pointsAwarded;
+  const p2Awarded = existing.pillars[1].pointsAwarded;
+  const p3Awarded = existing.pillars[2].pointsAwarded;
+  const p4Awarded = p4Eval.pointsAwarded;
+
+  const pillars: [PillarSummary, PillarSummary, PillarSummary, PillarSummary] = [
+    existing.pillars[0],
+    existing.pillars[1],
+    existing.pillars[2],
+    {
+      id: "auth_transport",
+      label: "Auth, Transport & Operational Safety",
+      pointsAwarded: p4Awarded,
+      pointsMax: 20,
+      percentage: Math.round((p4Awarded / 20) * 100),
+      evaluated: true,
+      checks: p4Checks,
+    },
+  ];
+
+  const rawPointsAwarded = p1Awarded + p2Awarded + p3Awarded + p4Awarded;
+  const score = Math.max(0, Math.min(100, rawPointsAwarded));
+  const criticalChecks = allChecks.filter((c) => c.criticalFlag);
+  const criticalReasons = criticalChecks.map((c) => `${c.id}: ${c.summary}`);
+  const uncappedGrade = gradeFromScore(score);
+  const hardCapped =
+    criticalChecks.length > 0 && gradeRank(uncappedGrade) > gradeRank("C+");
+  const grade: McpScoreGrade = hardCapped ? "C+" : uncappedGrade;
+  const gradeColor = gradeColorForGrade(grade);
+
+  const { headlineFinding, topIssues } = makeHeadlineFinding({
+    checks: allChecks,
+    tools: existing.tools,
+    metrics: existing.metrics,
+    projectedSavings: existing.projectedSavings,
+  });
+
+  return {
+    ...existing,
+    rubricVersion: RUBRIC_VERSION,
+    score,
+    rawPointsAwarded,
+    rawPointsMax: 100,
+    grade,
+    uncappedGrade,
+    gradeColor,
+    hardCapped,
+    criticalReasons,
+    headlineFinding,
+    topIssues,
+    pillars,
+    checks: allChecks,
+    probeSummary: p4Eval.probeSummary,
+  };
+}
+
+export function makeHeadlineFinding(params: {
   checks: readonly ScoreCheckResult[];
   tools: readonly ToolAuditRow[];
   metrics: McpScoreReport["metrics"];
@@ -2058,209 +2440,18 @@ export function scoreMcpServer(input: McpScoreInput): McpScoreReport {
         PUBLIC_FEEDBACK_TOOL_PATTERN.test(normalizeIdentifierForMatching(row.name));
       return !isBenignFeedback;
     }).length;
-    const isPublicReadOnly =
-      nonFeedbackWriteCount === 0 && http.allowsUnauthenticatedAccess;
-
-    probeSummary = {
-      transport: "http",
-      usesHttps: http.usesHttps,
-      hasOauthPrm: http.hasOauthPrm,
-      supportsPkceS256: http.supportsPkceS256,
-      supportsDcr: http.supportsDcr,
-      supportsCimd: http.supportsCimd,
-      ...(http.supportsWag !== undefined ? { supportsWag: http.supportsWag } : {}),
-      latencyMs: http.introspectLatencyMs,
-    };
-
-    // 4A.1 auth.https_transport (5 pts)
-    const httpsPass = http.usesHttps || http.isLocalhost;
-    p4Checks.push({
-      id: "auth.https_transport",
-      pillar: "auth_transport",
-      title: "HTTPS transport security",
-      pointsAwarded: httpsPass ? 5 : 0,
-      pointsMax: 5,
-      severity: http.usesHttps ? "pass" : http.isLocalhost ? "info" : "critical",
-      passed: httpsPass,
-      criticalFlag: !httpsPass,
-      summary: http.usesHttps
-        ? "Remote MCP endpoint enforces HTTPS."
-        : http.isLocalhost
-          ? "Localhost http:// endpoint (exempt from remote TLS requirement)."
-          : "Remote MCP endpoint uses plaintext http:// without TLS.",
-      affectedTools: [],
-      ...(!httpsPass
-        ? {
-            remediation:
-              "Serve remote Streamable HTTP MCP endpoints exclusively over https:// with valid TLS certificates.",
-          }
-        : {}),
+    const p4Eval = evaluateHttpPillar4({
+      http,
+      effectiveWriteCount,
+      nonFeedbackWriteCount,
     });
-
-    // 4A.2 auth.oauth_prm_discovery (7 pts)
-    let prmPts: number;
-    let prmSeverity: ScoreCheckSeverity;
-    let prmCritical = false;
-    let prmSummary: string;
-    let prmRemediation: string | undefined;
-
-    if (isPublicReadOnly) {
-      prmPts = 7;
-      prmSeverity = "pass";
-      prmSummary =
-        effectiveWriteCount === 0
-          ? "Intentional public read-only MCP server with 0 write tools."
-          : "Intentional public read-only MCP server (only benign feedback submission exposed unauthenticated).";
-    } else if (http.allowsUnauthenticatedAccess && nonFeedbackWriteCount > 0) {
-      prmPts = 0;
-      prmSeverity = "critical";
-      prmCritical = true;
-      prmSummary = `Exposes ${nonFeedbackWriteCount} write tool(s) without requiring authentication (no HTTP 401 challenge).`;
-      prmRemediation =
-        "Return HTTP 401 with WWW-Authenticate Bearer resource_metadata on unauthenticated requests and publish /.well-known/oauth-protected-resource (RFC 9728).";
-    } else if (http.hasOauthPrm && http.unauthenticatedStatus === 401 && http.hasResourceMetadataHeader) {
-      prmPts = 7;
-      prmSeverity = "pass";
-      prmSummary =
-        "Valid RFC 9728 /.well-known/oauth-protected-resource metadata and HTTP 401 WWW-Authenticate resource_metadata challenge verified.";
-    } else if (http.hasOauthPrm && http.unauthenticatedStatus === 401) {
-      prmPts = 5;
-      prmSeverity = "warn";
-      prmSummary =
-        "RFC 9728 OAuth Protected Resource Metadata is published, but HTTP 401 WWW-Authenticate omits resource_metadata.";
-      prmRemediation =
-        "Include resource_metadata=\"https://<host>/.well-known/oauth-protected-resource\" in the HTTP 401 WWW-Authenticate header.";
-    } else if (http.unauthenticatedStatus === 401) {
-      prmPts = 3;
-      prmSeverity = "warn";
-      prmSummary =
-        "Returns HTTP 401 for unauthenticated access (Bearer-only), without RFC 9728 OAuth Protected Resource Metadata discovery.";
-      prmRemediation =
-        "Publish /.well-known/oauth-protected-resource (RFC 9728) and advertise resource_metadata in the 401 WWW-Authenticate header for zero-manual-secret OAuth 2.1 onboarding.";
-    } else {
-      prmPts = 3;
-      prmSeverity = "warn";
-      prmSummary =
-        "Endpoint rejects unauthenticated requests, but lacks RFC 9728 OAuth Protected Resource Metadata discovery.";
-      prmRemediation =
-        "Return a standard HTTP 401 with WWW-Authenticate resource_metadata and serve /.well-known/oauth-protected-resource.";
-    }
-
-    p4Checks.push({
-      id: "auth.oauth_prm_discovery",
-      pillar: "auth_transport",
-      title: "OAuth 2.1 Protected Resource Metadata (RFC 9728)",
-      pointsAwarded: prmPts,
-      pointsMax: 7,
-      severity: prmSeverity,
-      passed: prmPts === 7,
-      criticalFlag: prmCritical,
-      summary: prmSummary,
-      affectedTools: [],
-      ...(prmRemediation ? { remediation: prmRemediation } : {}),
-    });
-
-    // 4A.3 auth.oauth_modern_flow (5 pts)
-    let flowPts: number;
-    let flowSeverity: ScoreCheckSeverity;
-    let flowSummary: string;
-    let flowRemediation: string | undefined;
-
-    if (isPublicReadOnly) {
-      flowPts = 5;
-      flowSeverity = "pass";
-      flowSummary =
-        effectiveWriteCount === 0
-          ? "Not applicable for public read-only server with 0 write tools (full credit)."
-          : "Not applicable for public read-only server (only benign feedback submission exposed unauthenticated; full credit).";
-    } else if (http.supportsWag) {
-      flowPts = 5;
-      flowSeverity = "pass";
-      const supported: string[] = ["WAG (jwt-bearer)"];
-      if (http.supportsPkceS256) supported.push("PKCE S256");
-      if (http.supportsDcr) supported.push("DCR");
-      if (http.supportsCimd) supported.push("SEP-991 CIMD");
-      flowSummary = `Authorization server supports modern headless MCP Workload Authorization Grant (${supported.join(" + ")}).`;
-    } else {
-      const pkcePts = http.supportsPkceS256 ? 3 : 0;
-      const regPts = http.supportsDcr || http.supportsCimd ? 2 : 0;
-      flowPts = pkcePts + regPts;
-      flowSeverity = flowPts === 5 ? "pass" : flowPts >= 3 ? "info" : "warn";
-      const supported: string[] = [];
-      if (http.supportsPkceS256) supported.push("PKCE S256");
-      if (http.supportsDcr) supported.push("DCR");
-      if (http.supportsCimd) supported.push("SEP-991 CIMD");
-      flowSummary =
-        flowPts === 5
-          ? `Authorization server supports modern MCP OAuth 2.1 (${supported.join(" + ")}).`
-          : supported.length > 0
-            ? `Authorization server advertises ${supported.join(", ")} but is missing ${!http.supportsPkceS256 ? "PKCE S256" : "DCR or SEP-991 CIMD"}.`
-            : "Authorization server metadata does not advertise PKCE S256, DCR, or SEP-991 CIMD.";
-      if (flowPts < 5) {
-        flowRemediation =
-          "Advertise S256 in code_challenge_methods_supported and enable Dynamic Client Registration (registration_endpoint) or SEP-991 CIMD.";
-      }
-    }
-
-    p4Checks.push({
-      id: "auth.oauth_modern_flow",
-      pillar: "auth_transport",
-      title: "OAuth 2.1 PKCE S256 and client registration (DCR/CIMD)",
-      pointsAwarded: flowPts,
-      pointsMax: 5,
-      severity: flowSeverity,
-      passed: flowPts === 5,
-      criticalFlag: false,
-      summary: flowSummary,
-      affectedTools: [],
-      ...(flowRemediation ? { remediation: flowRemediation } : {}),
-    });
-
-    // 4A.4 auth.introspect_latency (3 pts)
-    const latency = http.introspectLatencyMs;
-    let latPts: number;
-    let latSeverity: ScoreCheckSeverity;
-    if (latency === null) {
-      latPts = 2;
-      latSeverity = "info";
-    } else if (latency < 2_000) {
-      latPts = 3;
-      latSeverity = "pass";
-    } else if (latency <= 5_000) {
-      latPts = 2;
-      latSeverity = "info";
-    } else if (latency <= 10_000) {
-      latPts = 1;
-      latSeverity = "warn";
-    } else {
-      latPts = 0;
-      latSeverity = "warn";
-    }
-    p4Checks.push({
-      id: "auth.introspect_latency",
-      pillar: "auth_transport",
-      title: "Connect and tools/list latency",
-      pointsAwarded: latPts,
-      pointsMax: 3,
-      severity: latSeverity,
-      passed: latPts === 3,
-      criticalFlag: false,
-      summary:
-        latency === null
-          ? "Connect + tools/list latency was not recorded."
-          : `Connect + tools/list completed in ${formatNumber(Math.round(latency))} ms (target < 2,000 ms).`,
-      affectedTools: [],
-      ...(latPts < 3
-        ? {
-            remediation:
-              "Cache tool catalog metadata on the server and keep MCP initialize + tools/list under 2,000 ms.",
-          }
-        : {}),
-    });
+    probeSummary = p4Eval.probeSummary;
+    p4Checks.push(...p4Eval.checks);
   } else if (input.probe?.transport === "stdio") {
     const stdio = input.probe.stdio;
     probeSummary = {
       transport: "stdio",
+      wagStatus: "not_applicable",
       latencyMs: stdio.coldStartLatencyMs,
       cleanShutdown: stdio.cleanShutdown,
     };

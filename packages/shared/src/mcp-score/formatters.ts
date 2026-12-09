@@ -207,6 +207,7 @@ export function generateFixMarkdown(
   lines.push(
     `| Projected scoped tokens | ${formatNumber(report.projectedSavings.scopedTokens)} (-${report.projectedSavings.savingsPercent}%, ${report.projectedSavings.scopedTools} tools) |`,
   );
+  lines.push(`| WAG headless auth | ${formatWagStatusLabel(report)} |`);
   lines.push("");
 
   if (report.criticalReasons.length > 0) {
@@ -281,6 +282,39 @@ export function generateFixMarkdown(
   }
 
   return lines.join("\n").trimEnd() + "\n";
+}
+
+/**
+ * Formats a concise human-readable WAG headless auth status label for a report.
+ */
+export function formatWagStatusLabel(report: McpScoreReport): string {
+  if (report.mode === "static_schema") {
+    return "Not evaluated (static mode)";
+  }
+  if (report.transport === "stdio") {
+    return "N/A (local stdio)";
+  }
+  const wagStatus = report.probeSummary?.wagStatus;
+  if (wagStatus === "supported" || report.probeSummary?.supportsWag === true) {
+    return "Supported (WAG)";
+  }
+  if (wagStatus === "partial_jwt_bearer") {
+    return "Partial (jwt-bearer only)";
+  }
+  if (wagStatus === "not_applicable") {
+    return "N/A (public read-only)";
+  }
+  if (wagStatus === "unsupported") {
+    return "Not supported";
+  }
+  const wagCheck = report.checks.find((c) => c.id === "auth.wag_support");
+  if (wagCheck) {
+    if (/public read-only/i.test(wagCheck.summary)) return "N/A (public read-only)";
+    if (wagCheck.passed) return "Supported (WAG)";
+    if (wagCheck.pointsAwarded > 0) return "Partial (jwt-bearer only)";
+    return "Not supported";
+  }
+  return "Not evaluated";
 }
 
 /**

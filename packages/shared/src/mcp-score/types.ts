@@ -7,6 +7,12 @@ export type McpTransportKind = "http" | "stdio" | "unknown";
 
 export type McpScoreMode = "full" | "static_schema";
 
+export type WagSupportStatus =
+  | "supported"
+  | "partial_jwt_bearer"
+  | "unsupported"
+  | "not_applicable";
+
 export type McpScoreGrade =
   | "A+"
   | "A"
@@ -84,8 +90,12 @@ export interface McpHttpProbeMetadata {
   supportsDcr: boolean;
   /** Authorization server advertises SEP-991 CIMD (client_id_metadata_document_supported). */
   supportsCimd: boolean;
-  /** Authorization server advertises Workload Authorization Grant (WAG) (`urn:ietf:params:oauth:grant-profile:wag`). */
+  /** Authorization server advertises RFC 7523 jwt-bearer grant type. */
+  supportsJwtBearer?: boolean;
+  /** Authorization server advertises Workload Authorization Grant (WAG) (`urn:ietf:params:oauth:grant-profile:wag`) with a valid token endpoint. */
   supportsWag?: boolean;
+  /** Validated HTTPS (or localhost) token_endpoint from AS metadata when available. */
+  wagTokenEndpoint?: string | null;
   /** Connect + tools/list latency in milliseconds. */
   introspectLatencyMs: number | null;
   /** True when tools/list or MCP access succeeded without authentication. */
@@ -213,7 +223,10 @@ export interface McpProbeSummary {
   supportsPkceS256?: boolean;
   supportsDcr?: boolean;
   supportsCimd?: boolean;
+  supportsJwtBearer?: boolean;
   supportsWag?: boolean;
+  wagTokenEndpoint?: string | null;
+  wagStatus?: WagSupportStatus;
   latencyMs?: number | null;
   cleanShutdown?: boolean;
 }

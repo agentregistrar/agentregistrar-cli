@@ -19,12 +19,16 @@ export interface McpHttpWagProbeMetadata extends McpHttpProbeMetadata {
   grantTypesSupported: string[];
   /** RFC 8414 `authorization_grant_profiles_supported` values advertised by the Authorization Server. */
   authorizationGrantProfilesSupported: string[];
+  /** True when the Authorization Server advertises `urn:ietf:params:oauth:grant-type:jwt-bearer`. */
+  supportsJwtBearer: boolean;
   /**
    * True when the Authorization Server advertises both
    * `urn:ietf:params:oauth:grant-type:jwt-bearer` and
-   * `urn:ietf:params:oauth:grant-profile:wag`.
+   * `urn:ietf:params:oauth:grant-profile:wag` with a valid HTTPS (or localhost) token_endpoint.
    */
   supportsWag: boolean;
+  /** Validated HTTPS (or localhost) `token_endpoint` from AS metadata, or null if missing/invalid. */
+  wagTokenEndpoint: string | null;
 }
 
 export type McpHttpTransportProbe = {
@@ -47,26 +51,49 @@ function extractStringList(value: unknown): string[] {
 }
 
 /**
- * Extracts `grant_types_supported` and `authorization_grant_profiles_supported`
- * from RFC 8414 / OIDC Authorization Server metadata and determines whether the
- * server advertises Workload Authorization Grant (WAG) support.
+ * Extracts `grant_types_supported`, `authorization_grant_profiles_supported`, and
+ * `token_endpoint` from RFC 8414 / OIDC Authorization Server metadata and
+ * determines whether the server advertises Workload Authorization Grant (WAG) support.
  */
 export function detectWagSupportFromAsMetadata(asDoc: Record<string, unknown>): {
   grantTypesSupported: string[];
   authorizationGrantProfilesSupported: string[];
+  supportsJwtBearer: boolean;
   supportsWag: boolean;
+  wagTokenEndpoint: string | null;
 } {
   const grantTypesSupported = extractStringList(asDoc.grant_types_supported);
   const authorizationGrantProfilesSupported = extractStringList(
     asDoc.authorization_grant_profiles_supported,
   );
+  const rawTokenEndpoint =
+    typeof asDoc.token_endpoint === "string" ? asDoc.token_endpoint.trim() : "";
+  let wagTokenEndpoint: string | null = null;
+  if (rawTokenEndpoint.length > 0) {
+    try {
+      const parsed = new URL(rawTokenEndpoint);
+      if (
+        parsed.protocol === "https:" ||
+        (parsed.protocol === "http:" && isLocalhostHost(parsed.hostname))
+      ) {
+        wagTokenEndpoint = parsed.toString();
+      }
+    } catch {
+      // Ignore malformed token_endpoint.
+    }
+  }
+  const hasValidTokenEndpoint = wagTokenEndpoint !== null;
+  const supportsJwtBearer = grantTypesSupported.includes(JWT_BEARER_GRANT_TYPE);
   const supportsWag =
-    grantTypesSupported.includes(JWT_BEARER_GRANT_TYPE) &&
-    authorizationGrantProfilesSupported.includes(WAG_GRANT_PROFILE);
+    supportsJwtBearer &&
+    authorizationGrantProfilesSupported.includes(WAG_GRANT_PROFILE) &&
+    hasValidTokenEndpoint;
   return {
     grantTypesSupported,
     authorizationGrantProfilesSupported,
+    supportsJwtBearer,
     supportsWag,
+    wagTokenEndpoint,
   };
 }
 
@@ -368,7 +395,9 @@ export async function probeHttpMcpServer(params: {
   let supportsCimd = false;
   let grantTypesSupported: string[] = [];
   let authorizationGrantProfilesSupported: string[] = [];
+  let supportsJwtBearer = false;
   let supportsWag = false;
+  let wagTokenEndpoint: string | null = null;
 
   const issuerCandidates =
     discoveredAuthServers.length > 0 ? discoveredAuthServers : [parsed.origin];
@@ -398,7 +427,9 @@ export async function probeHttpMcpServer(params: {
     const wagInfo = detectWagSupportFromAsMetadata(asDoc);
     grantTypesSupported = wagInfo.grantTypesSupported;
     authorizationGrantProfilesSupported = wagInfo.authorizationGrantProfilesSupported;
+    supportsJwtBearer = wagInfo.supportsJwtBearer;
     supportsWag = wagInfo.supportsWag;
+    wagTokenEndpoint = wagInfo.wagTokenEndpoint;
     break;
   }
 
@@ -415,7 +446,9 @@ export async function probeHttpMcpServer(params: {
     supportsCimd,
     grantTypesSupported,
     authorizationGrantProfilesSupported,
+    supportsJwtBearer,
     supportsWag,
+    wagTokenEndpoint,
     introspectLatencyMs: params.introspectLatencyMs,
     allowsUnauthenticatedAccess,
     authUsed: params.authUsed,
