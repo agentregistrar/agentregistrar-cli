@@ -31,7 +31,6 @@ export const AgentOwnerTypeSchema = z.enum(["human", "team"]);
 export const PropagationModeSchema = z.enum([
   "mode_a",
   "mode_b",
-  "mode_c",
   "mode_d_wag",
   "none",
 ]);
@@ -231,8 +230,6 @@ export const PdpEvaluateRequestSchema = z
     requested_tool: ToolNameSchema.optional(),
     mode_a_agent_id: BoundedIdentifierSchema.optional(),
     mode_b_agent_id: BoundedIdentifierSchema.optional(),
-    header_agent_id: BoundedIdentifierSchema.optional(),
-    agent_token: z.string().trim().min(1).max(4096).optional(),
     authorization_token: z.string().trim().min(1).max(8192).optional(),
     gateway_resource_uri: z.string().trim().min(1).max(2048).optional(),
     stepup_token: z.string().trim().min(1).max(4096).optional(),
@@ -501,7 +498,7 @@ export const PdpSnapshotPolicyRuleSchema = z
     denied_tools: z.array(ToolNameSchema),
     denied_databases: z.array(DatabaseNameSchema),
     stepup_tools: z.array(ToolNameSchema),
-    require_signed_agent_token: z.boolean(),
+    require_wag_auth: z.boolean(),
     priority: z.number().int(),
     mode: PdpPolicyModeSchema.optional(),
     sql_policy: PdpSqlPolicySchema.optional(),
@@ -696,12 +693,6 @@ export const RevokeTeamAgentInputSchema = z
   })
   .strict();
 
-export const MintAgentTokenInputSchema = z
-  .object({
-    ttl_seconds: z.number().int().min(60).max(3600).default(300),
-  })
-  .strict();
-
 function normalizeOptionalHttpsUrl(
   value: string | null | undefined,
   ctx: z.RefinementCtx,
@@ -841,7 +832,7 @@ export const CreatePolicyRuleInputSchema = z
     denied_tools: z.array(ToolNameSchema).max(500).default([]),
     denied_databases: z.array(DatabaseNameSchema).max(200).default([]),
     stepup_tools: z.array(ToolNameSchema).max(500).default([]),
-    require_signed_agent_token: z.boolean().default(false),
+    require_wag_auth: z.boolean().default(false),
     priority: z.number().int().min(0).max(10000).default(100),
     enabled: z.boolean().default(true),
     mode: PdpPolicyModeSchema.optional(),
@@ -958,7 +949,7 @@ export const OrgPolicyExplainInputSchema = z
     requested_tool: ToolNameSchema.optional(),
     caller_sub: BoundedSubjectSchema.optional(),
     caller_scopes: z.array(BoundedIdentifierSchema).max(128).optional(),
-    has_signed_agent_token: z.boolean().optional(),
+    has_wag_auth: z.boolean().optional(),
     has_stepup_approval: z.boolean().optional(),
     requested_tool_arguments: z.record(z.string(), z.unknown()).optional(),
   })
@@ -1134,7 +1125,6 @@ export type UpdateTeamInput = z.infer<typeof UpdateTeamInputSchema>;
 export type UpsertTeamMemberInput = z.infer<typeof UpsertTeamMemberInputSchema>;
 export type CreateTeamAgentInput = z.infer<typeof CreateTeamAgentInputSchema>;
 export type RevokeTeamAgentInput = z.infer<typeof RevokeTeamAgentInputSchema>;
-export type MintAgentTokenInput = z.infer<typeof MintAgentTokenInputSchema>;
 export type CreateGatewayConnectionInput = z.infer<
   typeof CreateGatewayConnectionInputSchema
 >;

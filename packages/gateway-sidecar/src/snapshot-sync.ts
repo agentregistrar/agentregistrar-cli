@@ -10,16 +10,13 @@ import { z } from "zod";
 import type { SidecarConfig } from "./config.js";
 import type { VerifiedModeDSignal } from "@agentregistrar/broker-core/pdp/evaluate";
 import {
-  PDP_AGENT_TOKEN_TYP,
   PDP_ES256_ALG,
   PDP_JWT_AUDIENCE,
   PDP_SNAPSHOT_JWT_TYP,
   PDP_STEPUP_TOKEN_TYP,
-  PdpAgentTokenClaimsSchema,
   PdpSignedSnapshotEnvelopeSchema,
   PdpSnapshotPayloadSchema,
   PdpStepupTokenClaimsSchema,
-  type PdpAgentTokenClaims,
   type PdpSnapshotPayload,
   type PdpSnapshotPublicWagJwk,
   type PdpStepupTokenClaims,
@@ -34,16 +31,6 @@ const FORBIDDEN_HEADER_PARAMS = ["jwk", "jku", "x5u", "x5c"] as const;
 const JwksResponseSchema = z.object({
   keys: z.array(z.record(z.string(), z.unknown())),
 });
-
-/** Pre-verified `X-Agent-Token` signal passed into `evaluatePolicy`. */
-export interface VerifiedAgentTokenSignal {
-  present: boolean;
-  valid: boolean;
-  agentId?: string | null;
-  orgId?: string | null;
-  ownerType?: "human" | "team" | null;
-  stewardSub?: string | null;
-}
 
 /** Pre-verified `X-Stepup-Token` signal passed into `evaluatePolicy`. */
 export interface VerifiedStepupTokenSignal {
@@ -103,7 +90,8 @@ function isSnapshotExpired(
 
 /**
  * Fetches, caches, and verifies ES256 JWS tokens (`snapshot_jwt`,
- * `X-Agent-Token`, `X-Stepup-Token`) against the control-plane JWKS endpoint.
+ * `X-Stepup-Token`, and RFC 9068 `at+jwt` Mode D tokens) against the
+ * control-plane JWKS endpoint.
  */
 export class JwksVerifier {
   private readonly config: SidecarConfig;
@@ -286,46 +274,12 @@ export class JwksVerifier {
     return payload;
   }
 
-  /** Verifies an ES256 `X-Agent-Token` (`ar-agent+jwt`). */
-  async verifyAgentToken(jwt: string): Promise<PdpAgentTokenClaims> {
-    const payload = await this.verifyEs256Jwt(jwt, PDP_AGENT_TOKEN_TYP, {
-      checkAudienceAndIssuer: true,
-    });
-    return PdpAgentTokenClaimsSchema.parse(payload);
-  }
-
   /** Verifies an ES256 `X-Stepup-Token` (`ar-stepup+jwt`). */
   async verifyStepupToken(jwt: string): Promise<PdpStepupTokenClaims> {
     const payload = await this.verifyEs256Jwt(jwt, PDP_STEPUP_TOKEN_TYP, {
       checkAudienceAndIssuer: true,
     });
     return PdpStepupTokenClaimsSchema.parse(payload);
-  }
-
-  /** Non-throwing wrapper converting `X-Agent-Token` into a policy signal. */
-  async verifyAgentTokenSignal(
-    rawToken: string | null | undefined,
-  ): Promise<VerifiedAgentTokenSignal | null> {
-    const token = rawToken?.trim();
-    if (!token) {
-      return null;
-    }
-    try {
-      const claims = await this.verifyAgentToken(token);
-      return {
-        present: true,
-        valid: true,
-        agentId: claims.sub,
-        orgId: claims.org_id,
-        ownerType: claims.owner_type,
-        stewardSub: claims.steward_sub,
-      };
-    } catch {
-      return {
-        present: true,
-        valid: false,
-      };
-    }
   }
 
   /** Non-throwing wrapper converting `X-Stepup-Token` into a policy signal. */
@@ -356,7 +310,7 @@ export class JwksVerifier {
   }
 
   /**
-   * Non-throwing Mode D verifier for `ar-gw-access+jwt` (reusing the Broker
+   * Non-throwing Mode D verifier for RFC 9068 `at+jwt` (reusing the Broker
    * ES256 JWKS cache) and direct inbound WAG / Claude Tag assertions (verified
    * offline against `snapshot.trusted_workload_issuers[].cached_jwks`).
    */

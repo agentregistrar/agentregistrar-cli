@@ -36,6 +36,7 @@ await esbuild.build({
     js: "#!/usr/bin/env node",
   },
   external: [
+    "@agentregistrar/wag",
     "@grpc/grpc-js",
     "@grpc/proto-loader",
     "@hono/node-server",
@@ -58,11 +59,10 @@ import type { z } from "zod";
 
 export declare const PDP_ES256_ALG = "ES256";
 export declare const PDP_JWT_AUDIENCE = "agentregistrar:pdp";
-export declare const PDP_AGENT_TOKEN_TYP = "ar-agent+jwt";
 export declare const PDP_STEPUP_TOKEN_TYP = "ar-stepup+jwt";
 export declare const PDP_SNAPSHOT_JWT_TYP = "ar-pdp-snapshot+jwt";
 export declare const WAG_TYP = "oauth-wag+jwt";
-export declare const GW_ACCESS_TOKEN_TYP = "ar-gw-access+jwt";
+export declare const OAUTH_JWT_ACCESS_TOKEN_TYP = "at+jwt";
 export declare const WAG_MAX_TTL_SECONDS = 900;
 export declare const WAG_MAX_CLOCK_SKEW_SECONDS = 60;
 export declare const CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS: readonly (string | null)[];
@@ -73,7 +73,7 @@ export declare function isKnownSharedWagIssuer(issuerUrl: string): boolean;
 export type PdpAccessMode = "read" | "write";
 export type PdpEffectiveAccessMode = "none" | "read" | "write";
 export type AgentOwnerType = "human" | "team";
-export type PropagationMode = "mode_a" | "mode_b" | "mode_c" | "mode_d_wag" | "none";
+export type PropagationMode = "mode_a" | "mode_b" | "mode_d_wag" | "none";
 export type WorkloadIssuerProfile = "wag" | "claude_tag";
 export type PdpDecision = "allow" | "deny";
 export type PdpPolicyMode = "enforce" | "monitor";
@@ -304,7 +304,7 @@ export interface PdpSnapshotPolicyRule {
   denied_tools: string[];
   denied_databases: string[];
   stepup_tools: string[];
-  require_signed_agent_token: boolean;
+  require_wag_auth: boolean;
   priority: number;
   sql_policy?: PdpSqlPolicy;
   argument_rules?: PdpArgumentRule[];
@@ -342,8 +342,6 @@ export interface PdpEvaluateRequest {
   requested_tool?: string;
   mode_a_agent_id?: string;
   mode_b_agent_id?: string;
-  header_agent_id?: string;
-  agent_token?: string;
   authorization_token?: string;
   gateway_resource_uri?: string;
   stepup_token?: string;
@@ -416,21 +414,8 @@ export interface LegacyEvaluateRequest {
   agent_id?: string;
   target: string;
   requested_tool?: string;
-  agent_token?: string;
   stepup_token?: string;
   requested_tool_arguments?: Record<string, unknown>;
-}
-
-export interface PdpAgentTokenClaims {
-  iss: string;
-  aud: string | string[];
-  sub: string;
-  org_id: string;
-  owner_type: AgentOwnerType;
-  steward_sub: string;
-  jti: string;
-  iat: number;
-  exp: number;
 }
 
 export interface PdpStepupTokenClaims {
@@ -491,7 +476,6 @@ export declare const StepupArgsHashSchema: z.ZodType<StepupArgsHash>;
 export declare const ToolCapabilityKindSchema: z.ZodType<ToolCapabilityKind>;
 export declare const WorkloadIssuerProfileSchema: z.ZodType<WorkloadIssuerProfile>;
 export declare const LegacyEvaluateRequestSchema: z.ZodType<LegacyEvaluateRequest>;
-export declare const PdpAgentTokenClaimsSchema: z.ZodType<PdpAgentTokenClaims>;
 export declare const PdpStepupTokenClaimsSchema: z.ZodType<PdpStepupTokenClaims>;
 
 export interface SidecarConfig {
@@ -530,15 +514,6 @@ export interface ParsedModeAPath {
   targetSlug: string;
 }
 
-export interface VerifiedAgentTokenSignal {
-  present: boolean;
-  valid: boolean;
-  agentId?: string | null;
-  orgId?: string | null;
-  ownerType?: AgentOwnerType | null;
-  stewardSub?: string | null;
-}
-
 export interface VerifiedStepupTokenSignal {
   present: boolean;
   valid: boolean;
@@ -557,8 +532,8 @@ export interface VerifiedModeDSignal {
   agentId?: string | null;
   orgId?: string | null;
   trustedIssuerId?: string | null;
-  stewardSub?: string | null;
-  stewardHumanId?: string | null;
+  maintainerSub?: string | null;
+  maintainerHumanId?: string | null;
   teamId?: string | null;
   autoProvisionAgents?: boolean;
   scopes?: readonly string[];
@@ -577,8 +552,6 @@ export interface EvaluatePolicyInput {
   argsHash?: string | null;
   modeAAgentId?: string | null;
   modeBAgentId?: string | null;
-  headerAgentId?: string | null;
-  agentToken?: VerifiedAgentTokenSignal | null;
   modeDToken?: VerifiedModeDSignal | null;
   stepupToken?: VerifiedStepupTokenSignal | null;
   decisionId?: string;
@@ -594,8 +567,6 @@ export interface ExtAuthzRequestSignals {
   callerScopes: string[];
   originalPath: string | null;
   modeBCandidates: string[];
-  headerAgentId: string | null;
-  rawAgentToken: string | null;
   rawStepupToken: string | null;
   rawAuthorizationToken?: string | null;
   explicitAuthorizationToken?: boolean;
@@ -607,9 +578,6 @@ export interface ExtAuthzRequestSignals {
 }
 
 export interface ExtAuthzTokenVerifier {
-  verifyAgentTokenSignal(
-    rawToken: string | null | undefined,
-  ): Promise<VerifiedAgentTokenSignal | null>;
   verifyStepupTokenSignal(
     rawToken: string | null | undefined,
   ): Promise<VerifiedStepupTokenSignal | null>;
@@ -660,9 +628,7 @@ export declare class AuditShipper {
 export declare class JwksVerifier implements ExtAuthzTokenVerifier {
   constructor(config: SidecarConfig);
   verifySnapshotJwt(snapshotJwt: string): Promise<PdpSnapshotPayload>;
-  verifyAgentToken(jwt: string): Promise<PdpAgentTokenClaims>;
   verifyStepupToken(jwt: string): Promise<PdpStepupTokenClaims>;
-  verifyAgentTokenSignal(rawToken: string | null | undefined): Promise<VerifiedAgentTokenSignal | null>;
   verifyStepupTokenSignal(rawToken: string | null | undefined): Promise<VerifiedStepupTokenSignal | null>;
   verifyModeDTokenSignal(params: {
     rawToken: string | null | undefined;

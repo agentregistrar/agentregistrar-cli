@@ -25,7 +25,6 @@ export {
   type ExtAuthzRequestSignals,
   type ExtAuthzTokenVerifier,
   type ParsedModeAPath,
-  type VerifiedAgentTokenSignal,
   type VerifiedModeDSignal,
   type VerifiedStepupTokenSignal,
 } from "@agentregistrar/broker-core/pdp/evaluate";

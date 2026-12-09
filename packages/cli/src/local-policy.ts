@@ -37,7 +37,7 @@ const MISPLACED_TARGET_POLICY_KEYS = new Set([
   "rate_limits",
   "default_action",
   "allow_read_only",
-  "require_signed_agent_token",
+  "require_wag_auth",
   "priority",
 ]);
 
@@ -314,7 +314,7 @@ function toSnapshotRule(
     denied_tools: rule.denied_tools ?? [],
     denied_databases: rule.denied_databases ?? [],
     stepup_tools: rule.stepup_tools ?? [],
-    require_signed_agent_token: rule.require_signed_agent_token ?? false,
+    require_wag_auth: rule.require_wag_auth ?? false,
     priority: rule.priority ?? 100,
     ...(rule.sql_policy ? { sql_policy: rule.sql_policy } : {}),
     ...(rule.argument_rules && rule.argument_rules.length > 0
@@ -433,7 +433,7 @@ export function synthesizeLocalSnapshot(params: {
                 : preset === "standard"
                   ? destructiveTools
                   : [],
-            require_signed_agent_token: false,
+            require_wag_auth: false,
             priority: 100,
             ...(hasSql
               ? {

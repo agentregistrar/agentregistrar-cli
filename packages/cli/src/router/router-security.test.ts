@@ -151,7 +151,7 @@ describe("CLI Router Security Hardening", () => {
           denied_tools: [],
           denied_databases: [],
           stepup_tools: [],
-          require_signed_agent_token: false,
+          require_wag_auth: false,
           priority: 100,
         },
       ],

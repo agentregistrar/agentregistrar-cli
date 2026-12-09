@@ -37,7 +37,7 @@ export const BUILTIN_POLICY_PACKS: readonly PolicyPack[] = [
           "create_release",
           "add_collaborator",
         ],
-        require_signed_agent_token: false,
+        require_wag_auth: false,
         priority: 100,
         argument_rules: [
           {
@@ -98,7 +98,7 @@ export const BUILTIN_POLICY_PACKS: readonly PolicyPack[] = [
         ],
         denied_databases: ["postgres_admin", "hr_payroll"],
         stepup_tools: [],
-        require_signed_agent_token: false,
+        require_wag_auth: false,
         priority: 100,
         sql_policy: {
           dialect: "postgres",
@@ -159,7 +159,7 @@ export const BUILTIN_POLICY_PACKS: readonly PolicyPack[] = [
         denied_tools: [],
         denied_databases: ["system", "sensitive"],
         stepup_tools: [],
-        require_signed_agent_token: false,
+        require_wag_auth: false,
         priority: 100,
         sql_policy: {
           dialect: "clickhouse",
@@ -267,7 +267,7 @@ export const BUILTIN_POLICY_PACKS: readonly PolicyPack[] = [
         ],
         denied_databases: [],
         stepup_tools: [],
-        require_signed_agent_token: false,
+        require_wag_auth: false,
         priority: 100,
         argument_rules: [
           {
@@ -384,7 +384,7 @@ export const BUILTIN_POLICY_PACKS: readonly PolicyPack[] = [
         ],
         denied_databases: [],
         stepup_tools: ["create_channel", "set_channel_topic"],
-        require_signed_agent_token: false,
+        require_wag_auth: false,
         priority: 100,
         argument_rules: [
           {
@@ -488,7 +488,7 @@ export const BUILTIN_POLICY_PACKS: readonly PolicyPack[] = [
           "cancel_subscription",
           "create_credit_note",
         ],
-        require_signed_agent_token: false,
+        require_wag_auth: false,
         priority: 100,
         argument_rules: [
           {
@@ -536,7 +536,7 @@ export const BUILTIN_POLICY_PACKS: readonly PolicyPack[] = [
         denied_tools: ["delete_file", "remove_directory"],
         denied_databases: [],
         stepup_tools: ["move_file"],
-        require_signed_agent_token: false,
+        require_wag_auth: false,
         priority: 100,
         argument_rules: [
           {
@@ -655,7 +655,7 @@ export const BUILTIN_POLICY_PACKS: readonly PolicyPack[] = [
           "notion-create-pages",
           "notion-update-page",
         ],
-        require_signed_agent_token: false,
+        require_wag_auth: false,
         priority: 100,
         argument_rules: [
           {

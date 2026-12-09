@@ -39,7 +39,7 @@ function sanitizeRequiredField(
  * Buffers sanitized decision audit records in a bounded in-memory ring queue
  * and ships batches asynchronously to `POST /api/pdp/v1/events/ingest`.
  *
- * Never buffers or transmits raw bearer tokens, `X-Agent-Token`,
+ * Never buffers or transmits raw bearer tokens, `X-Stepup-Token`,
  * `X-Stepup-Token`, or MCP JSON-RPC arguments/responses.
  */
 export class AuditShipper {

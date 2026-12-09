@@ -94,8 +94,7 @@ function normalizeEvaluateBody(
         caller_scopes: callerScopes,
         target_slug: legacy.data.target,
         requested_tool: legacy.data.requested_tool,
-        header_agent_id: legacy.data.agent_id,
-        agent_token: legacy.data.agent_token,
+        mode_a_agent_id: legacy.data.agent_id,
         stepup_token: legacy.data.stepup_token,
         ...(legacy.data.requested_tool_arguments !== undefined
           ? { requested_tool_arguments: legacy.data.requested_tool_arguments }
@@ -215,8 +214,6 @@ export function createSidecarHttpApp(deps: HttpServerDeps): Hono {
           callerScopes,
           originalPath,
           modeBCandidates,
-          headerAgentId: c.req.header("x-agent-id")?.trim() || null,
-          rawAgentToken: c.req.header("x-agent-token") ?? null,
           rawStepupToken: c.req.header("x-stepup-token") ?? null,
           rawAuthorizationToken,
           explicitAuthorizationToken: Boolean(explicitModeDToken),
@@ -283,13 +280,9 @@ export function createSidecarHttpApp(deps: HttpServerDeps): Hono {
 
     const input = normalized.data;
     const hasOtherAgentSignal = Boolean(
-      input.mode_a_agent_id ||
-        input.mode_b_agent_id ||
-        input.header_agent_id ||
-        input.agent_token,
+      input.mode_a_agent_id || input.mode_b_agent_id,
     );
-    const [agentToken, stepupToken, modeDToken] = await Promise.all([
-      jwksVerifier.verifyAgentTokenSignal(input.agent_token),
+    const [stepupToken, modeDToken] = await Promise.all([
       jwksVerifier.verifyStepupTokenSignal(input.stepup_token),
       input.authorization_token
         ? jwksVerifier.verifyModeDTokenSignal({
@@ -319,8 +312,6 @@ export function createSidecarHttpApp(deps: HttpServerDeps): Hono {
       argsHash: computedArgsHash,
       modeAAgentId: input.mode_a_agent_id ?? null,
       modeBAgentId: input.mode_b_agent_id ?? null,
-      headerAgentId: input.header_agent_id ?? null,
-      agentToken,
       modeDToken,
       stepupToken,
     });

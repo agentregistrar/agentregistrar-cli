@@ -186,7 +186,7 @@ export class UpstreamMcpPool {
       // Never advertise `capabilities.sampling` by default (fail-closed against LLM hijacking).
       const targetSamplingPolicy = this.samplingPolicies.get(slug);
       const client = new Client(
-        { name: "agentregistrar-router", version: "0.4.1" },
+        { name: "agentregistrar-router", version: "0.5.0" },
         { capabilities: {} },
       );
 

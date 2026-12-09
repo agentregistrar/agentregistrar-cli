@@ -5,7 +5,8 @@
  * - Zero DB, HTTP, or Node/env I/O imports: executes identically in hosted
  *   `apps/broker-api`, in-VPC `packages/gateway-sidecar`, and `arctl router`.
  * - Fail-closed cross-channel agent identity resolution (Mode A path, Mode B
- *   JWT `act.sub` / `agent_id`, Mode C `X-Agent-Id` / verified `X-Agent-Token`).
+ *   JWT `act.sub` / `agent_id`, and Mode D `mode_d_wag` RFC 9068 `at+jwt` or
+ *   direct WAG `oauth-wag+jwt`).
  * - Four-layer strict permission intersection (`caller_scopes ∩ org_ceiling ∩
  *   team_ceiling ∩ agent_policy`) with zero privilege escalation, including
  *   monotonic narrowing of `sql_policy` and `argument_rules`.
@@ -121,22 +122,6 @@ export function classifySnapshotTool(
   return tool.read_only_hint === true ? "read" : "write";
 }
 
-/** Pre-verified `X-Agent-Token` signal passed into {@link evaluatePolicy}. */
-export interface VerifiedAgentTokenSignal {
-  /** True when an `X-Agent-Token` header/field was supplied by the caller. */
-  present: boolean;
-  /** True iff signature, `typ`, `alg`, `iss`, `aud`, and `exp` verified. */
-  valid: boolean;
-  /** Verified `sub` (`agent_id`) claim when `valid === true`. */
-  agentId?: string | null;
-  /** Verified `org_id` claim when `valid === true`. */
-  orgId?: string | null;
-  /** Verified `owner_type` claim when `valid === true`. */
-  ownerType?: AgentOwnerType | null;
-  /** Verified `steward_sub` claim when `valid === true`. */
-  stewardSub?: string | null;
-}
-
 /** Normalizes a SHA-256 `args_hash` string to `sha256:<64 lowercase hex>`, or `null` if invalid. */
 export function normalizeArgsHash(
   value: string | null | undefined,
@@ -214,11 +199,11 @@ export interface VerifiedStepupTokenSignal {
 
 /** Pre-verified Mode D (`mode_d_wag`) signal passed into {@link evaluatePolicy}. */
 export interface VerifiedModeDSignal {
-  /** True when a Mode D gateway access token or direct WAG was detected. */
+  /** True when a Mode D gateway access token (`at+jwt`) or direct WAG was detected. */
   present: boolean;
   /** True iff cryptographic signature, issuer, audience, claims, and expiry verified. */
   valid: boolean;
-  /** Mode D verification path (`ar-gw-access+jwt` vs direct inbound WAG). */
+  /** Mode D verification path (RFC 9068 `at+jwt` vs direct inbound WAG). */
   path?: "gateway_access_token" | "direct_wag" | null;
   /** Canonical PDP deny reason code when `valid === false`. */
   errorCode?: string | null;
@@ -228,10 +213,10 @@ export interface VerifiedModeDSignal {
   orgId?: string | null;
   /** Matched `org_trusted_workload_issuers.id` UUID (Path D2). */
   trustedIssuerId?: string | null;
-  /** Accountable human steward subject (`steward_sub`). */
-  stewardSub?: string | null;
-  /** Accountable human steward UUID (`default_steward_human_id`, Path D2). */
-  stewardHumanId?: string | null;
+  /** Accountable human maintainer subject (`maintainer_sub`). */
+  maintainerSub?: string | null;
+  /** Accountable human maintainer UUID (`default_steward_human_id`, Path D2). */
+  maintainerHumanId?: string | null;
   /** Default or claim-mapped team UUID (`default_team_id` / `claim_team_map`, Path D2). */
   teamId?: string | null;
   /** Whether the matched Path D2 issuer allows unsynced read-safe auto-provisioned evaluation. */
@@ -258,8 +243,6 @@ export interface EvaluatePolicyInput {
   argsHash?: string | null;
   modeAAgentId?: string | null;
   modeBAgentId?: string | null;
-  headerAgentId?: string | null;
-  agentToken?: VerifiedAgentTokenSignal | null;
   modeDToken?: VerifiedModeDSignal | null;
   stepupToken?: VerifiedStepupTokenSignal | null;
   /** Optional pre-generated decision ID (defaults to `dec_<uuid>`). */
@@ -278,8 +261,6 @@ export interface ExtAuthzRequestSignals {
   callerScopes: string[];
   originalPath: string | null;
   modeBCandidates: string[];
-  headerAgentId: string | null;
-  rawAgentToken: string | null;
   rawStepupToken: string | null;
   /** Optional inbound `Authorization: Bearer <jwt>` or `X-Ar-Wag-Token` for Mode D. */
   rawAuthorizationToken?: string | null;
@@ -295,9 +276,6 @@ export interface ExtAuthzRequestSignals {
 
 /** Structural JWKS token verifier contract shared with sidecar and routers. */
 export interface ExtAuthzTokenVerifier {
-  verifyAgentTokenSignal(
-    rawToken: string | null | undefined,
-  ): Promise<VerifiedAgentTokenSignal | null>;
   verifyStepupTokenSignal(
     rawToken: string | null | undefined,
   ): Promise<VerifiedStepupTokenSignal | null>;
@@ -610,7 +588,7 @@ function evaluateTargetPermissions(params: {
   allowedTools: string[];
   deniedDatabases: string[];
   stepupTools: string[];
-  requireSignedAgentToken: boolean;
+  requireWagAuth: boolean;
   composedSqlPolicy: ComposedSqlPolicy;
   argumentRules: PdpArgumentRule[];
 } {
@@ -729,11 +707,11 @@ function evaluateTargetPermissions(params: {
     applyOrgLayer ? snapshot.org.stepup_tools : [],
   );
   const allowedToolLists: string[][] = [];
-  let requireSignedAgentToken = false;
+  let requireWagAuth = false;
 
   for (const rule of matchingRules) {
-    if (rule.require_signed_agent_token) {
-      requireSignedAgentToken = true;
+    if (rule.require_wag_auth) {
+      requireWagAuth = true;
     }
     for (const tool of rule.denied_tools) {
       deniedTools.add(tool);
@@ -930,7 +908,7 @@ function evaluateTargetPermissions(params: {
     allowedTools,
     deniedDatabases: composedSqlPolicy.deniedDatabases,
     stepupTools: [...resolvedStepupTools].sort(),
-    requireSignedAgentToken,
+    requireWagAuth,
     composedSqlPolicy,
     argumentRules,
   };
@@ -1098,63 +1076,9 @@ export function evaluatePolicy(
     });
   }
 
-  // 1. Validate Mode C X-Agent-Token verification result before resolving identity.
-  const agentToken = input.agentToken ?? null;
-  if (agentToken?.present && !agentToken.valid) {
-    return buildDenyResult({
-      decisionId,
-      reasonCode: "invalid_agent_token",
-      agentId: null,
-      agentStatus: null,
-      ownerType: null,
-      humanSub: explicitCallerSub,
-      stewardSub: null,
-      stewardHumanId: null,
-      propagationMode: "mode_c",
-      policyVersion,
-    });
-  }
-
-  if (agentToken?.present && agentToken.valid) {
-    const tokenAgentId = agentToken.agentId?.trim() || "";
-    if (!tokenAgentId) {
-      return buildDenyResult({
-        decisionId,
-        reasonCode: "invalid_agent_token",
-        agentId: null,
-        agentStatus: null,
-        ownerType: null,
-        humanSub: explicitCallerSub,
-        stewardSub: null,
-        stewardHumanId: null,
-        propagationMode: "mode_c",
-        policyVersion,
-      });
-    }
-    if (agentToken.orgId && agentToken.orgId !== input.snapshot.org.id) {
-      return buildDenyResult({
-        decisionId,
-        reasonCode: "invalid_agent_token",
-        agentId: tokenAgentId,
-        agentStatus: null,
-        ownerType: null,
-        humanSub: explicitCallerSub,
-        stewardSub: null,
-        stewardHumanId: null,
-        propagationMode: "mode_c",
-        policyVersion,
-      });
-    }
-  }
-
-  // 2. Collect non-empty agent identity candidates across Mode A / B / C / D.
+  // 1. Collect non-empty agent identity candidates across Mode A / B / D.
   const modeA = input.modeAAgentId?.trim() || "";
   const modeB = input.modeBAgentId?.trim() || "";
-  const headerId = input.headerAgentId?.trim() || "";
-  const tokenId =
-    agentToken?.present && agentToken.valid
-      ? agentToken.agentId?.trim() || ""
-      : "";
 
   const candidates: Array<{ mode: Exclude<PropagationMode, "none">; id: string }> =
     [];
@@ -1163,12 +1087,6 @@ export function evaluatePolicy(
   }
   if (modeB) {
     candidates.push({ mode: "mode_b", id: modeB });
-  }
-  if (headerId) {
-    candidates.push({ mode: "mode_c", id: headerId });
-  }
-  if (tokenId) {
-    candidates.push({ mode: "mode_c", id: tokenId });
   }
 
   const isModeDActive = Boolean(modeDToken?.present && modeDToken.valid);
@@ -1194,7 +1112,7 @@ export function evaluatePolicy(
           agentStatus: null,
           ownerType: null,
           humanSub: explicitCallerSub,
-          stewardSub: modeDToken.stewardSub ?? null,
+          stewardSub: modeDToken.maintainerSub ?? null,
           stewardHumanId: null,
           propagationMode,
           policyVersion,
@@ -1211,7 +1129,7 @@ export function evaluatePolicy(
           agentStatus: null,
           ownerType: null,
           humanSub: explicitCallerSub,
-          stewardSub: modeDToken.stewardSub ?? null,
+          stewardSub: modeDToken.maintainerSub ?? null,
           stewardHumanId: null,
           propagationMode,
           policyVersion,
@@ -1230,8 +1148,8 @@ export function evaluatePolicy(
           agentId: gwAgentId,
           agentStatus: "revoked",
           ownerType: null,
-          humanSub: explicitCallerSub || modeDToken.stewardSub?.trim() || "",
-          stewardSub: modeDToken.stewardSub ?? null,
+          humanSub: explicitCallerSub || modeDToken.maintainerSub?.trim() || "",
+          stewardSub: modeDToken.maintainerSub ?? null,
           stewardHumanId: null,
           propagationMode,
           policyVersion,
@@ -1266,8 +1184,8 @@ export function evaluatePolicy(
             agentStatus: null,
             ownerType: null,
             humanSub: explicitCallerSub,
-            stewardSub: modeDToken.stewardSub ?? null,
-            stewardHumanId: modeDToken.stewardHumanId ?? null,
+            stewardSub: modeDToken.maintainerSub ?? null,
+            stewardHumanId: modeDToken.maintainerHumanId ?? null,
             propagationMode,
             policyVersion,
             externalIss: resolvedExternalIss,
@@ -1284,9 +1202,9 @@ export function evaluatePolicy(
             agentId: null,
             agentStatus: null,
             ownerType: null,
-            humanSub: explicitCallerSub || modeDToken.stewardSub?.trim() || "",
-            stewardSub: modeDToken.stewardSub ?? null,
-            stewardHumanId: modeDToken.stewardHumanId ?? null,
+            humanSub: explicitCallerSub || modeDToken.maintainerSub?.trim() || "",
+            stewardSub: modeDToken.maintainerSub ?? null,
+            stewardHumanId: modeDToken.maintainerHumanId ?? null,
             propagationMode,
             policyVersion,
             externalIss: resolvedExternalIss,
@@ -1294,19 +1212,19 @@ export function evaluatePolicy(
           });
         }
 
-        const defaultStewardSub = modeDToken.stewardSub?.trim() || "";
-        const defaultStewardHumanId = modeDToken.stewardHumanId?.trim() || "";
+        const defaultMaintainerSub = modeDToken.maintainerSub?.trim() || "";
+        const defaultMaintainerHumanId = modeDToken.maintainerHumanId?.trim() || "";
         const defaultTeamId = modeDToken.teamId?.trim() || "";
-        if (!defaultStewardSub || !defaultStewardHumanId || !defaultTeamId) {
+        if (!defaultMaintainerSub || !defaultMaintainerHumanId || !defaultTeamId) {
           return buildDenyResult({
             decisionId,
             reasonCode: "missing_accountable_steward",
             agentId: null,
             agentStatus: null,
             ownerType: "team",
-            humanSub: explicitCallerSub || defaultStewardSub,
+            humanSub: explicitCallerSub || defaultMaintainerSub,
             stewardSub: null,
-            stewardHumanId: defaultStewardHumanId || null,
+            stewardHumanId: defaultMaintainerHumanId || null,
             propagationMode,
             policyVersion,
             externalIss: resolvedExternalIss,
@@ -1324,9 +1242,9 @@ export function evaluatePolicy(
             agentId: null,
             agentStatus: null,
             ownerType: "team",
-            humanSub: explicitCallerSub || defaultStewardSub,
-            stewardSub: defaultStewardSub,
-            stewardHumanId: defaultStewardHumanId,
+            humanSub: explicitCallerSub || defaultMaintainerSub,
+            stewardSub: defaultMaintainerSub,
+            stewardHumanId: defaultMaintainerHumanId,
             propagationMode,
             policyVersion,
             externalIss: resolvedExternalIss,
@@ -1335,7 +1253,7 @@ export function evaluatePolicy(
         }
 
         // Unseen auto-provisioned Path D2 agent: evaluate in fail-closed read-safe
-        // mode under default team + accountable steward + org ceilings until synced.
+        // mode under default team + accountable maintainer + org ceilings until synced.
         isUnsyncedModeDAgent = true;
         modeDAccessCeiling = "read";
         agent = {
@@ -1343,12 +1261,12 @@ export function evaluatePolicy(
           slug: "wag-pending",
           status: "active",
           owner_type: "team",
-          human_id: defaultStewardHumanId,
-          owner_human_sub: defaultStewardSub,
+          human_id: defaultMaintainerHumanId,
+          owner_human_sub: defaultMaintainerSub,
           org_id: input.snapshot.org.id,
           team_id: mappedTeam.id,
-          steward_human_id: defaultStewardHumanId,
-          steward_sub: defaultStewardSub,
+          steward_human_id: defaultMaintainerHumanId,
+          steward_sub: defaultMaintainerSub,
           allowed_caller_subjects: [],
           scopes: [...(modeDToken.scopes ?? [])],
           external_issuer_id: modeDToken.trustedIssuerId ?? null,
@@ -1372,13 +1290,7 @@ export function evaluatePolicy(
       });
     }
 
-    propagationMode = tokenId
-      ? "mode_c"
-      : modeA
-        ? "mode_a"
-        : modeB
-          ? "mode_b"
-          : "mode_c";
+    propagationMode = modeA ? "mode_a" : "mode_b";
 
     const distinctIds = new Set(candidates.map((c) => c.id));
     if (distinctIds.size > 1) {
@@ -1427,47 +1339,8 @@ export function evaluatePolicy(
     (resolvedAgent.owner_type === "human"
       ? resolvedAgent.owner_human_sub
       : (resolvedAgent.steward_sub?.trim() ||
-          modeDToken?.stewardSub?.trim() ||
+          modeDToken?.maintainerSub?.trim() ||
           ""));
-
-  if (agentToken?.present && agentToken.valid) {
-    if (agentToken.ownerType && agentToken.ownerType !== resolvedAgent.owner_type) {
-      return buildDenyResult({
-        decisionId,
-        reasonCode: "invalid_agent_token",
-        agentId: publicAgentId,
-        agentStatus: resolvedAgent.status,
-        ownerType: resolvedAgent.owner_type,
-        humanSub: callerSub,
-        stewardSub: resolvedAgent.steward_sub ?? null,
-        stewardHumanId: resolvedAgent.steward_human_id ?? null,
-        propagationMode,
-        policyVersion,
-        externalIss: resolvedExternalIss,
-        externalSub: resolvedExternalSub,
-      });
-    }
-    if (
-      agentToken.stewardSub &&
-      resolvedAgent.steward_sub &&
-      agentToken.stewardSub !== resolvedAgent.steward_sub
-    ) {
-      return buildDenyResult({
-        decisionId,
-        reasonCode: "invalid_agent_token",
-        agentId: publicAgentId,
-        agentStatus: resolvedAgent.status,
-        ownerType: resolvedAgent.owner_type,
-        humanSub: callerSub,
-        stewardSub: resolvedAgent.steward_sub,
-        stewardHumanId: resolvedAgent.steward_human_id ?? null,
-        propagationMode,
-        policyVersion,
-        externalIss: resolvedExternalIss,
-        externalSub: resolvedExternalSub,
-      });
-    }
-  }
 
   if (resolvedAgent.status === "suspended") {
     return buildDenyResult({
@@ -1672,16 +1545,11 @@ export function evaluatePolicy(
       allowedToolsByTarget[targetSlug] = requestedEval.allowedTools;
     }
 
-    // Enforce signed agent token requirement if any active policy rule sets it.
-    // Mode D verified ES256 tokens (`ar-gw-access+jwt` / `oauth-wag+jwt`) satisfy
-    // cryptographic agent authentication alongside Mode C `X-Agent-Token`.
-    const hasCryptographicAgentAuth =
-      (agentToken?.present === true && agentToken.valid === true) ||
-      isModeDActive;
-    if (requestedEval.requireSignedAgentToken && !hasCryptographicAgentAuth) {
+    // Enforce Mode D cryptographic WAG / RFC 9068 `at+jwt` requirement if any active policy rule sets `require_wag_auth`.
+    if (requestedEval.requireWagAuth && !isModeDActive) {
       return buildDenyResult({
         decisionId,
-        reasonCode: "signed_agent_token_required",
+        reasonCode: "wag_auth_required",
         agentId: publicAgentId,
         agentStatus: resolvedAgent.status,
         ownerType: resolvedAgent.owner_type,
@@ -2268,15 +2136,11 @@ export async function evaluateExtAuthzSignals(params: {
   const targetSlug = signals.targetSlug || parsedModeA?.targetSlug || "";
   const requestedTool = signals.requestedTool?.trim() || null;
   const hasOtherAgentSignal = Boolean(
-    modeAAgentId ||
-      signals.modeBCandidates.length > 0 ||
-      signals.headerAgentId ||
-      signals.rawAgentToken?.trim(),
+    modeAAgentId || signals.modeBCandidates.length > 0,
   );
 
-  const [agentToken, stepupToken, modeDToken, computedArgsHash] =
+  const [stepupToken, modeDToken, computedArgsHash] =
     await Promise.all([
-      jwksVerifier.verifyAgentTokenSignal(signals.rawAgentToken),
       jwksVerifier.verifyStepupTokenSignal(signals.rawStepupToken),
       jwksVerifier.verifyModeDTokenSignal && signals.rawAuthorizationToken
         ? jwksVerifier.verifyModeDTokenSignal({
@@ -2320,8 +2184,6 @@ export async function evaluateExtAuthzSignals(params: {
       argsHash: computedArgsHash,
       modeAAgentId,
       modeBAgentId: signals.modeBCandidates[0] ?? null,
-      headerAgentId: signals.headerAgentId,
-      agentToken,
       modeDToken,
       stepupToken,
     });

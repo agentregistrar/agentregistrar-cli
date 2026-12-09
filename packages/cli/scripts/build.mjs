@@ -32,7 +32,7 @@ await esbuild.build({
   format: "esm",
   sourcemap: false,
   treeShaking: true,
-  external: ["@modelcontextprotocol/sdk", "yaml", "zod"],
+  external: ["@agentregistrar/wag", "@modelcontextprotocol/sdk", "yaml", "zod"],
   alias: {
     "@agentregistrar/broker-core": path.join(repoRoot, "packages/broker-core/src"),
     "@agentregistrar/shared": path.join(repoRoot, "packages/shared/src"),

@@ -44,7 +44,7 @@ import {
 } from "@agentregistrar/shared/schemas/pdp";
 import {
   CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS,
-  GW_ACCESS_TOKEN_TYP,
+  OAUTH_JWT_ACCESS_TOKEN_TYP,
   SUPPORTED_INBOUND_WAG_ALGS,
   WAG_MAX_CLOCK_SKEW_SECONDS,
   WAG_MAX_TTL_SECONDS,
@@ -56,11 +56,8 @@ import {
 /** ES256 algorithm identifier enforced across all Agent Registrar PDP JWTs. */
 export const PDP_ES256_ALG = "ES256";
 
-/** Audience claim shared by Gateway Control Plane v1 ES256 tokens. */
+/** Audience claim shared by Gateway Control Plane ES256 step-up tokens. */
 export const PDP_JWT_AUDIENCE = "agentregistrar:pdp";
-
-/** JWS `typ` header for Mode C `X-Agent-Token` credentials. */
-export const PDP_AGENT_TOKEN_TYP = "ar-agent+jwt";
 
 /** JWS `typ` header for short-lived `X-Stepup-Token` approvals. */
 export const PDP_STEPUP_TOKEN_TYP = "ar-stepup+jwt";
@@ -70,7 +67,7 @@ export const PDP_SNAPSHOT_JWT_TYP = "ar-pdp-snapshot+jwt";
 
 export {
   CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS,
-  GW_ACCESS_TOKEN_TYP,
+  OAUTH_JWT_ACCESS_TOKEN_TYP,
   SUPPORTED_INBOUND_WAG_ALGS,
   WAG_MAX_CLOCK_SKEW_SECONDS,
   WAG_MAX_TTL_SECONDS,
@@ -159,7 +156,6 @@ export const LegacyEvaluateRequestSchema = z
     agent_id: BoundedIdentifierSchema.optional(),
     target: z.string().trim().min(1).max(64),
     requested_tool: ToolNameSchema.optional(),
-    agent_token: z.string().trim().min(1).max(4096).optional(),
     stepup_token: z.string().trim().min(1).max(4096).optional(),
     requested_tool_arguments: z.record(z.string(), z.unknown()).optional(),
   })
@@ -172,23 +168,6 @@ export const PdpSnapshotPayloadSchema = SharedPdpSnapshotPayloadSchema.extend({
   exp: z.number().int().positive().optional(),
   iss: z.string().optional(),
 }).strict();
-
-export const PdpAgentTokenClaimsSchema = z
-  .object({
-    iss: NonEmptyBoundedString(512),
-    aud: z.union([
-      z.literal(PDP_JWT_AUDIENCE),
-      z.array(z.string()).refine((vals) => vals.includes(PDP_JWT_AUDIENCE)),
-    ]),
-    sub: NonEmptyBoundedString(128),
-    org_id: z.string().uuid(),
-    owner_type: AgentOwnerTypeSchema,
-    steward_sub: NonEmptyBoundedString(256),
-    jti: NonEmptyBoundedString(128),
-    iat: z.number().int().nonnegative(),
-    exp: z.number().int().positive(),
-  })
-  .strict();
 
 export const PdpStepupTokenClaimsSchema = z
   .object({
@@ -249,5 +228,4 @@ export type {
 export type PdpSnapshotPublicWagJwk = z.infer<typeof PdpSnapshotPublicWagJwkSchema>;
 export type LegacyEvaluateRequest = z.infer<typeof LegacyEvaluateRequestSchema>;
 export type PdpSnapshotPayload = z.infer<typeof PdpSnapshotPayloadSchema>;
-export type PdpAgentTokenClaims = z.infer<typeof PdpAgentTokenClaimsSchema>;
 export type PdpStepupTokenClaims = z.infer<typeof PdpStepupTokenClaimsSchema>;

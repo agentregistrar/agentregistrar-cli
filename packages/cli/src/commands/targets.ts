@@ -1119,7 +1119,7 @@ export async function runTargetsCommand(
                   : preset === "standard"
                     ? destructiveTools.slice(0, 500)
                     : [],
-              require_signed_agent_token: preset === "strict",
+              require_wag_auth: preset === "strict",
               ...(sqlPolicy ? { sql_policy: sqlPolicy } : {}),
             };
 

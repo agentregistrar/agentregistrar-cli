@@ -1,31 +1,69 @@
 /**
  * Browser-safe Workload Authorization Grant (WAG) protocol constants and pure
- * URL/issuer helpers (`draft-carleton-workload-authz-grant-02` & MCP `ext-auth`).
+ * URL/issuer helpers (`draft-carleton-workload-authz-grant-02`, RFC 9068
+ * `at+jwt`, & MCP `ext-auth`).
  *
- * Zero Node built-in imports, zero `process.env` reads, zero external runtime
- * dependencies — safe to re-export from `@agentregistrar/shared/client`.
+ * Re-exports standard WAG 0.2.0 constants directly from `@agentregistrar/wag`
+ * alongside thin Agent Registrar-specific plan limits and URL formatters.
+ *
+ * Zero Node built-in imports, zero `process.env` reads — safe to re-export
+ * from `@agentregistrar/shared/client`.
  */
+import {
+  ACCESS_TOKEN_DEFAULT_CLOCK_SKEW_SECONDS,
+  ACCESS_TOKEN_DEFAULT_MAX_TTL_SECONDS,
+  CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS,
+  FORBIDDEN_HEADER_PARAMS,
+  JWT_BEARER_GRANT_TYPE,
+  KNOWN_SHARED_WAG_ISSUERS,
+  MAX_JTI_LENGTH,
+  OAUTH_ACCESS_TOKEN_TYPE,
+  OAUTH_JWT_ACCESS_TOKEN_TYP,
+  SUPPORTED_WAG_ALGS,
+  TOKEN_EXCHANGE_GRANT_TYPE,
+  WAG_DEFAULT_CLOCK_SKEW_SECONDS,
+  WAG_DEFAULT_MAX_TTL_SECONDS,
+  WAG_GRANT_PROFILE,
+  WAG_GRANT_TYPE_JWT_BEARER,
+  WAG_GRANT_TYPE_TOKEN_EXCHANGE,
+  WAG_MAX_NICKNAME_LENGTH,
+  WAG_TOKEN_TYPE,
+  WAG_TYP,
+  type SupportedWagAlg,
+  type WagIssuerProfile,
+} from "@agentregistrar/wag";
 
-/** JWS `typ` header value for standard Workload Authorization Grants. */
-export const WAG_TYP = "oauth-wag+jwt" as const;
+export {
+  ACCESS_TOKEN_DEFAULT_CLOCK_SKEW_SECONDS,
+  ACCESS_TOKEN_DEFAULT_MAX_TTL_SECONDS,
+  CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS,
+  FORBIDDEN_HEADER_PARAMS,
+  JWT_BEARER_GRANT_TYPE,
+  KNOWN_SHARED_WAG_ISSUERS,
+  MAX_JTI_LENGTH,
+  OAUTH_ACCESS_TOKEN_TYPE,
+  OAUTH_JWT_ACCESS_TOKEN_TYP,
+  SUPPORTED_WAG_ALGS,
+  TOKEN_EXCHANGE_GRANT_TYPE,
+  WAG_DEFAULT_CLOCK_SKEW_SECONDS,
+  WAG_DEFAULT_MAX_TTL_SECONDS,
+  WAG_GRANT_PROFILE,
+  WAG_GRANT_TYPE_JWT_BEARER,
+  WAG_GRANT_TYPE_TOKEN_EXCHANGE,
+  WAG_MAX_NICKNAME_LENGTH,
+  WAG_TOKEN_TYPE,
+  WAG_TYP,
+  type SupportedWagAlg,
+  type WagIssuerProfile,
+};
 
-/** OAuth token type URI for WAG (RFC 8693 `requested_token_type` / response). */
-export const WAG_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:wag" as const;
-
-/** OAuth token type URI for OAuth 2.0 access tokens (RFC 8693 `subject_token_type`). */
-export const ACCESS_TOKEN_TYPE =
-  "urn:ietf:params:oauth:token-type:access_token" as const;
+/** Alias for {@link OAUTH_ACCESS_TOKEN_TYPE} (`urn:ietf:params:oauth:token-type:access_token`). */
+export const ACCESS_TOKEN_TYPE = OAUTH_ACCESS_TOKEN_TYPE;
 
 /** Supported asymmetric JWS algorithms for inbound WAG verification (RFC 8725: never `none` or `HS*`). */
-export const SUPPORTED_INBOUND_WAG_ALGS = [
-  "ES256",
-  "ES384",
-  "RS256",
-  "PS256",
-  "EdDSA",
-] as const;
+export const SUPPORTED_INBOUND_WAG_ALGS = SUPPORTED_WAG_ALGS;
 
-export type SupportedInboundWagAlg = (typeof SUPPORTED_INBOUND_WAG_ALGS)[number];
+export type SupportedInboundWagAlg = SupportedWagAlg;
 
 /** Standard/non-tenant JWT claim names disallowed in `tenant_claim_name` to prevent cross-tenant DoS/squatting. */
 export const DISALLOWED_TENANT_CLAIM_NAMES = [
@@ -78,21 +116,6 @@ export const WAG_PLAN_LIMITS = {
   },
 } as const;
 
-/** RFC 8414 `authorization_grant_profiles_supported` identifier for WAG. */
-export const WAG_GRANT_PROFILE =
-  "urn:ietf:params:oauth:grant-profile:wag" as const;
-
-/** RFC 7523 JWT Bearer grant type URI. */
-export const JWT_BEARER_GRANT_TYPE =
-  "urn:ietf:params:oauth:grant-type:jwt-bearer" as const;
-
-/** RFC 8693 OAuth 2.0 Token Exchange grant type URI. */
-export const TOKEN_EXCHANGE_GRANT_TYPE =
-  "urn:ietf:params:oauth:grant-type:token-exchange" as const;
-
-/** JWS `typ` header value for Agent Registrar ES256 gateway access tokens. */
-export const GW_ACCESS_TOKEN_TYP = "ar-gw-access+jwt" as const;
-
 /** Default lifetime in seconds for outbound WAGs issued by Agent Registrar. */
 export const WAG_DEFAULT_TTL_SECONDS = 45;
 
@@ -100,30 +123,13 @@ export const WAG_DEFAULT_TTL_SECONDS = 45;
 export const WAG_DEFAULT_NBF_SKEW_SECONDS = 5;
 
 /** Maximum allowed assertion lifetime (`exp - iat`) in seconds on verification. */
-export const WAG_MAX_TTL_SECONDS = 900;
+export const WAG_MAX_TTL_SECONDS = WAG_DEFAULT_MAX_TTL_SECONDS;
 
 /** Maximum allowed clock skew in seconds for `nbf`/`exp`/`iat` on verification. */
-export const WAG_MAX_CLOCK_SKEW_SECONDS = 60;
+export const WAG_MAX_CLOCK_SKEW_SECONDS = WAG_DEFAULT_CLOCK_SKEW_SECONDS;
 
-/** Default lifetime in seconds for ES256 gateway access tokens (`ar-gw-access+jwt`). */
-export const GW_ACCESS_TOKEN_DEFAULT_TTL_SECONDS = 300;
-
-/** Default accepted JWS `typ` header values for `profile = "claude_tag"`. */
-export const CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS: readonly (string | null)[] = [
-  WAG_TYP,
-  "JWT",
-  null,
-] as const;
-
-/**
- * Known multi-tenant shared Workload Identity Providers where `iss` alone does
- * NOT identify a single customer organization. Registrations targeting these
- * issuers MUST specify `tenant_claim_name` + `tenant_claim_value` and/or
- * `subject_prefix`.
- */
-export const KNOWN_SHARED_WAG_ISSUERS = [
-  "https://identity.anthropic.com/agents",
-] as const;
+/** Default lifetime in seconds for AS-issued RFC 9068 `at+jwt` gateway access tokens (5 min). */
+export const ACCESS_TOKEN_DEFAULT_TTL_SECONDS = 300;
 
 export type KnownSharedWagIssuer = (typeof KNOWN_SHARED_WAG_ISSUERS)[number];
 
@@ -197,7 +203,7 @@ export function formatAgentWagSubject(
 
 /**
  * Sanitizes an optional display-only WAG `nickname` claim (trims, strips ASCII
- * control characters, and caps at 64 characters). Never use in authz decisions.
+ * control characters, and caps at 64 Unicode code points). Never use in authz decisions.
  */
 export function sanitizeWagNickname(
   nickname: string | null | undefined,
@@ -209,5 +215,5 @@ export function sanitizeWagNickname(
   if (cleaned.length === 0) {
     return null;
   }
-  return cleaned.slice(0, 64);
+  return Array.from(cleaned).slice(0, WAG_MAX_NICKNAME_LENGTH).join("");
 }

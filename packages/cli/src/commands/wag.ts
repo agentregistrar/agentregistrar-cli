@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
-  TOKEN_EXCHANGE_GRANT_TYPE,
   WAG_TOKEN_TYPE,
-} from "@agentregistrar/shared/constants/wag";
+  WagVerificationError,
+  exchangeTokenForWag,
+} from "@agentregistrar/wag";
 import { OrgApiClient, type GlobalCliOptions } from "../client.js";
 import { resolveCliSettings } from "../config.js";
 import {
@@ -548,49 +549,45 @@ async function runWagExchange(
       apiUrl: globals.apiUrl,
     });
     const brokerTokenEndpoint = `${settings.apiUrl.replace(/\/+$/, "")}/api/oauth/token`;
-    const form = new URLSearchParams({
-      grant_type: TOKEN_EXCHANGE_GRANT_TYPE,
-      subject_token: subjectToken,
-      subject_token_type: WAG_TOKEN_TYPE,
-      requested_token_type: WAG_TOKEN_TYPE,
-      audience: targetAudience,
-    });
-    if (optionalResource) form.set("resource", optionalResource);
-    if (scope) form.set("scope", scope);
-
-    const resp = await fetch(brokerTokenEndpoint, {
-      method: "POST",
-      headers: {
-        "content-type": "application/x-www-form-urlencoded",
-        accept: "application/json",
-      },
-      body: form.toString(),
-      signal: AbortSignal.timeout(15_000),
-    });
-    const rawBody = await resp.text();
-    let bodyJson: Record<string, unknown> = {};
+    let allowInsecureLocalhost = process.env.WAG_ALLOW_LOCALHOST === "1";
     try {
-      bodyJson = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+      const host = new URL(brokerTokenEndpoint).hostname.toLowerCase();
+      if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
+        allowInsecureLocalhost = true;
+      }
     } catch {
-      bodyJson = {};
+      // Let exchangeTokenForWag validate cleanly.
     }
-    if (!resp.ok || typeof bodyJson.access_token !== "string") {
-      const errCode =
-        typeof bodyJson.error === "string"
-          ? bodyJson.error
-          : `token_exchange_http_${resp.status}`;
-      const errDesc =
-        typeof bodyJson.error_description === "string"
-          ? bodyJson.error_description
-          : `Transitive WAG token exchange failed (HTTP ${resp.status}).`;
+
+    let exchanged;
+    try {
+      exchanged = await exchangeTokenForWag({
+        tokenEndpoint: brokerTokenEndpoint,
+        subjectToken,
+        subjectTokenType: WAG_TOKEN_TYPE,
+        requestedTokenType: WAG_TOKEN_TYPE,
+        audience: targetAudience,
+        resource: optionalResource,
+        scope,
+        timeoutMs: 15_000,
+        allowInsecureLocalhost,
+      });
+    } catch (err) {
+      if (err instanceof WagVerificationError) {
+        throw new CliError(
+          err.status === 401 || err.status === 403 ? EXIT_AUTH : EXIT_ERROR,
+          err.oauthError || err.code,
+          err.message,
+        );
+      }
       throw new CliError(
-        resp.status === 401 || resp.status === 403 ? EXIT_AUTH : EXIT_ERROR,
-        errCode,
-        errDesc,
+        EXIT_ERROR,
+        "token_exchange_failed",
+        err instanceof Error ? err.message : "Transitive WAG token exchange failed.",
       );
     }
 
-    const issuedWag = bodyJson.access_token;
+    const issuedWag = exchanged.access_token;
     const headerLine = `Authorization: Bearer ${issuedWag}`;
     if (json) {
       printJson({
@@ -600,10 +597,10 @@ async function runWagExchange(
         audience: targetAudience,
         ...(optionalResource ? { resource: optionalResource } : {}),
         access_token: issuedWag,
-        issued_token_type: bodyJson.issued_token_type ?? WAG_TOKEN_TYPE,
-        token_type: bodyJson.token_type ?? "N_A",
-        expires_in: bodyJson.expires_in ?? 45,
-        ...(typeof bodyJson.scope === "string" ? { scope: bodyJson.scope } : {}),
+        issued_token_type: exchanged.issued_token_type ?? WAG_TOKEN_TYPE,
+        token_type: exchanged.token_type ?? "N_A",
+        expires_in: exchanged.expires_in ?? 45,
+        ...(typeof exchanged.scope === "string" ? { scope: exchanged.scope } : {}),
         ...(parsed.values.header ? { header: headerLine } : {}),
       });
     } else if (parsed.values.header) {

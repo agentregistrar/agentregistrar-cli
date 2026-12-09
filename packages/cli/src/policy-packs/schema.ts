@@ -91,7 +91,7 @@ export const PolicyPackRuleSchema = z.object({
   denied_tools: z.array(z.string()).default([]),
   denied_databases: z.array(z.string()).default([]),
   stepup_tools: z.array(z.string()).default([]),
-  require_signed_agent_token: z.boolean().default(false),
+  require_wag_auth: z.boolean().default(false),
   priority: z.number().int().min(0).max(10_000).default(100),
   sql_policy: FlexibleSqlPolicySchema.optional(),
   argument_rules: z.array(FlexibleArgumentRuleSchema).optional(),

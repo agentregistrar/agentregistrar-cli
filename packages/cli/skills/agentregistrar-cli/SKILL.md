@@ -62,7 +62,7 @@ agentregistrar unwrap
    ```
    - Verifies signed `ar-pdp-snapshot+jwt` (or local `.agentregistrar.yaml` in `--local` mode) and filters `tools/list` before the LLM sees disallowed tools.
    - Enforces unified 4-layer policy across `tools/call`, `resources/*`, and `prompts/*`, Shadow Mode (`mode: monitor`, never overriding agent revocation or enforce ceilings), SQL dialect/column/WHERE/LIMIT guardrails, declarative argument rules, and per-agent sliding-window loop circuit breakers.
-   - In `--inbound-auth wag|ar-as` mode, verifies multi-alg (`ES256`, `ES384`, `RS256`, `PS256`, `EdDSA`) direct WAG tokens and `ar-gw-access+jwt`, serves RFC 9728 metadata, strips inbound `Authorization`, and protects `/_router/invalidate` & `/_router/status`.
+   - In `--inbound-auth wag|ar-as` mode, verifies multi-alg (`ES256`, `ES384`, `RS256`, `PS256`, `EdDSA`) direct WAG tokens (`oauth-wag+jwt`) and RFC 9068 `at+jwt` access tokens, serves RFC 9728 metadata, strips inbound `Authorization`, and protects `/_router/invalidate` & `/_router/status`.
    - Binds step-up approvals to canonical SHA-256 `args_hash` and waits up to `--stepup-wait` seconds on `stepup_required`.
 
 ## Workload Authorization Grants (WAG) & Transitive Federation

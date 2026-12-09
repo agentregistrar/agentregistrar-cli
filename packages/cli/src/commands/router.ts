@@ -48,7 +48,6 @@ import { RouterSnapshotManager } from "../router/snapshot-client.js";
 import { UpstreamMcpPool } from "../router/upstream-pool.js";
 
 interface RequestTokenContext {
-  agentToken: string | null;
   stepupToken: string | null;
   inboundIdentity: VerifiedInboundWagIdentity | null;
 }
@@ -190,29 +189,27 @@ function createMcpServerForContext(
   },
 ): Server {
   const server = new Server(
-    { name: "agentregistrar-router", version: "0.4.1" },
+    { name: "agentregistrar-router", version: "0.5.0" },
     { capabilities: { tools: {}, resources: {}, prompts: {} } },
   );
 
-  // Security invariant (P2): in HTTP mode, read per-request headers (`X-Agent-Token`,
-  // `X-Stepup-Token`, verified `inboundIdentity`) strictly from AsyncLocalStorage —
+  // Security invariant (P2): in HTTP mode, read per-request headers (`X-Stepup-Token`,
+  // verified `inboundIdentity`) strictly from AsyncLocalStorage —
   // never capture them on the MCP session context across subsequent requests.
   const getEffectiveTokens = () => {
     const reqCtx = httpRequestContext.getStore();
     return {
-      agentToken: reqCtx?.agentToken ?? null,
       stepupToken: reqCtx?.stepupToken ?? null,
       inboundIdentity: reqCtx?.inboundIdentity ?? null,
     };
   };
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const { agentToken, inboundIdentity } = getEffectiveTokens();
+    const { inboundIdentity } = getEffectiveTokens();
     const { tools, stats } = await engine.listTools({
       agentId: inboundIdentity?.agentId ?? ctx.agentId,
       targetSlug: ctx.targetSlug,
       prefixTools: ctx.prefixTools,
-      agentToken,
       inboundIdentity,
     });
     process.stderr.write(
@@ -232,7 +229,7 @@ function createMcpServerForContext(
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { agentToken, stepupToken, inboundIdentity } = getEffectiveTokens();
+    const { stepupToken, inboundIdentity } = getEffectiveTokens();
     const args =
       request.params.arguments && typeof request.params.arguments === "object"
         ? (request.params.arguments as Record<string, unknown>)
@@ -242,7 +239,6 @@ function createMcpServerForContext(
       args,
       agentId: inboundIdentity?.agentId ?? ctx.agentId,
       targetSlug: ctx.targetSlug,
-      agentToken,
       stepupToken,
       inboundIdentity,
       clientCapabilities: server.getClientCapabilities(),
@@ -252,62 +248,57 @@ function createMcpServerForContext(
   });
 
   server.setRequestHandler(ListResourcesRequestSchema, async (request) => {
-    const { agentToken, inboundIdentity } = getEffectiveTokens();
+    const { inboundIdentity } = getEffectiveTokens();
     const res = await engine.listResources({
       targetSlug: ctx.targetSlug,
       cursor: request.params?.cursor,
       agentId: inboundIdentity?.agentId ?? ctx.agentId,
-      agentToken,
       inboundIdentity,
     });
     return res as any;
   });
 
   server.setRequestHandler(ListResourceTemplatesRequestSchema, async (request) => {
-    const { agentToken, inboundIdentity } = getEffectiveTokens();
+    const { inboundIdentity } = getEffectiveTokens();
     const res = await engine.listResourceTemplates({
       targetSlug: ctx.targetSlug,
       cursor: request.params?.cursor,
       agentId: inboundIdentity?.agentId ?? ctx.agentId,
-      agentToken,
       inboundIdentity,
     });
     return res as any;
   });
 
   server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
-    const { agentToken, inboundIdentity } = getEffectiveTokens();
+    const { inboundIdentity } = getEffectiveTokens();
     const res = await engine.readResource({
       uri: request.params.uri,
       targetSlug: ctx.targetSlug,
       agentId: inboundIdentity?.agentId ?? ctx.agentId,
-      agentToken,
       inboundIdentity,
     });
     return res as any;
   });
 
   server.setRequestHandler(ListPromptsRequestSchema, async (request) => {
-    const { agentToken, inboundIdentity } = getEffectiveTokens();
+    const { inboundIdentity } = getEffectiveTokens();
     const res = await engine.listPrompts({
       targetSlug: ctx.targetSlug,
       prefixPrompts: ctx.prefixTools,
       cursor: request.params?.cursor,
       agentId: inboundIdentity?.agentId ?? ctx.agentId,
-      agentToken,
       inboundIdentity,
     });
     return res as any;
   });
 
   server.setRequestHandler(GetPromptRequestSchema, async (request) => {
-    const { agentToken, inboundIdentity } = getEffectiveTokens();
+    const { inboundIdentity } = getEffectiveTokens();
     const res = await engine.getPrompt({
       name: request.params.name,
       arguments: request.params.arguments,
       targetSlug: ctx.targetSlug,
       agentId: inboundIdentity?.agentId ?? ctx.agentId,
-      agentToken,
       inboundIdentity,
     });
     return res as any;
@@ -915,8 +906,6 @@ export async function runRouterCommand(
         }
       }
 
-      const agentToken =
-        typeof req.headers["x-agent-token"] === "string" ? req.headers["x-agent-token"] : null;
       const stepupToken =
         typeof req.headers["x-stepup-token"] === "string" ? req.headers["x-stepup-token"] : null;
       const sessionId =
@@ -938,7 +927,7 @@ export async function runRouterCommand(
           }
           const body = req.method === "POST" ? await readJsonRequestBody(req) : undefined;
           await httpRequestContext.run(
-            { agentToken, stepupToken, inboundIdentity },
+            { stepupToken, inboundIdentity },
             () => existing.transport.handleRequest(req, res, body),
           );
           return;
@@ -965,7 +954,7 @@ export async function runRouterCommand(
           };
           await server.connect(transport);
           await httpRequestContext.run(
-            { agentToken, stepupToken, inboundIdentity },
+            { stepupToken, inboundIdentity },
             () => transport.handleRequest(req, res, body),
           );
           if (!isInit) {

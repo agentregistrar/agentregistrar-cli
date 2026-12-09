@@ -345,8 +345,6 @@ function extractGrpcRequestSignals(
       callerScopes,
       originalPath,
       modeBCandidates: Array.from(modeBSet),
-      headerAgentId: getHeader(httpHeaders, "x-agent-id")?.trim() ?? null,
-      rawAgentToken: getHeader(httpHeaders, "x-agent-token") ?? null,
       rawStepupToken: getHeader(httpHeaders, "x-stepup-token") ?? null,
       rawAuthorizationToken,
       explicitAuthorizationToken: Boolean(explicitModeDToken),

@@ -2,7 +2,9 @@ import {
   JWT_BEARER_GRANT_TYPE,
   WAG_GRANT_PROFILE,
   WAG_TOKEN_TYPE,
-} from "@agentregistrar/shared/constants/wag";
+  WagVerificationError,
+  exchangeWagGrant,
+} from "@agentregistrar/wag";
 import { resolveCliSettings } from "../config.js";
 import {
   findCliToken,
@@ -121,7 +123,7 @@ async function fetchJsonMetadata(
       method: "GET",
       headers: {
         accept: "application/json",
-        "user-agent": "agentregistrar-cli/0.4.1",
+        "user-agent": "agentregistrar-cli/0.5.0",
       },
       redirect: "follow",
       signal: AbortSignal.timeout(timeoutMs),
@@ -225,7 +227,7 @@ async function probeWwwAuthenticateResourceMetadata(
       headers: {
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
-        "user-agent": "agentregistrar-cli/0.4.1",
+        "user-agent": "agentregistrar-cli/0.5.0",
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -236,7 +238,7 @@ async function probeWwwAuthenticateResourceMetadata(
           capabilities: {},
           clientInfo: {
             name: "agentregistrar-wag-probe",
-            version: "0.4.1",
+            version: "0.5.0",
           },
         },
       }),
@@ -629,7 +631,8 @@ export async function mintBrokerWagAssertion(params: {
 
 /**
  * Exchanges a signed WAG (`oauth-wag+jwt`) for a short-lived Bearer `access_token`
- * at a target Authorization Server using RFC 7523 (`jwt-bearer`) with no client secret.
+ * at a target Authorization Server using `@agentregistrar/wag`'s `exchangeWagGrant`
+ * (RFC 7523 `jwt-bearer`, client-free).
  */
 export async function exchangeWagForAccessToken(params: {
   tokenEndpoint: string;
@@ -641,29 +644,47 @@ export async function exchangeWagForAccessToken(params: {
 }): Promise<WagTokenExchangeResult> {
   const fetchImpl = params.fetchImpl ?? fetch;
   const timeoutMs = params.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-
-  const form = new URLSearchParams();
-  form.set("grant_type", JWT_BEARER_GRANT_TYPE);
-  form.set("assertion", params.assertion);
-  if (params.resource?.trim()) {
-    form.set("resource", params.resource.trim());
-  }
-  if (params.scope?.trim()) {
-    form.set("scope", params.scope.trim());
-  }
-
-  let resp: Response;
+  let allowInsecureLocalhost = process.env.WAG_ALLOW_LOCALHOST === "1";
   try {
-    resp = await fetchImpl(params.tokenEndpoint, {
-      method: "POST",
-      headers: {
-        "content-type": "application/x-www-form-urlencoded",
-        accept: "application/json",
-      },
-      body: form.toString(),
-      signal: AbortSignal.timeout(timeoutMs),
+    const host = new URL(params.tokenEndpoint).hostname.toLowerCase();
+    if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
+      allowInsecureLocalhost = true;
+    }
+  } catch {
+    // Let exchangeWagGrant validate and throw cleanly.
+  }
+
+  try {
+    const res = await exchangeWagGrant({
+      tokenEndpoint: params.tokenEndpoint,
+      assertion: params.assertion,
+      resource: params.resource?.trim() || undefined,
+      scope: params.scope?.trim() || undefined,
+      fetch: fetchImpl,
+      timeoutMs,
+      allowInsecureLocalhost,
     });
+    const expiresIn =
+      typeof res.expires_in === "number" &&
+      Number.isFinite(res.expires_in) &&
+      res.expires_in > 0
+        ? Math.floor(res.expires_in)
+        : 300;
+    return {
+      access_token: res.access_token,
+      token_type: res.token_type || "Bearer",
+      expires_in: expiresIn,
+      ...(typeof res.scope === "string" && res.scope.trim().length > 0
+        ? { scope: res.scope.trim() }
+        : {}),
+    };
   } catch (err) {
+    if (err instanceof WagVerificationError) {
+      throw new WagAuthError(err.oauthError || err.code, err.message, {
+        status: err.status,
+        hint: err.errorUri ? `See ${err.errorUri}` : undefined,
+      });
+    }
     throw new WagAuthError(
       "token_exchange_network_error",
       `WAG token exchange at ${params.tokenEndpoint} failed: ${
@@ -671,64 +692,6 @@ export async function exchangeWagForAccessToken(params: {
       }`,
     );
   }
-
-  const text = await resp.text();
-  let body: Record<string, unknown> | null = null;
-  if (text.trim()) {
-    try {
-      const parsed = JSON.parse(text) as unknown;
-      if (isPlainRecord(parsed)) body = parsed;
-    } catch {
-      body = null;
-    }
-  }
-
-  if (!resp.ok) {
-    const code = String(body?.error ?? body?.code ?? `http_${resp.status}`);
-    const message = String(
-      body?.error_description ??
-        body?.message ??
-        (resp.statusText || `HTTP ${resp.status} from ${params.tokenEndpoint}`),
-    );
-    const errorUri = typeof body?.error_uri === "string" ? body.error_uri : undefined;
-    throw new WagAuthError(code, message, {
-      status: resp.status,
-      hint: errorUri ? `See ${errorUri}` : undefined,
-    });
-  }
-
-  const accessToken =
-    typeof body?.access_token === "string" && body.access_token.trim().length > 0
-      ? body.access_token.trim()
-      : null;
-  if (!accessToken) {
-    throw new WagAuthError(
-      "invalid_token_response",
-      `Authorization server at ${params.tokenEndpoint} did not return an access_token.`,
-    );
-  }
-
-  const expiresIn =
-    typeof body?.expires_in === "number" &&
-    Number.isFinite(body.expires_in) &&
-    body.expires_in > 0
-      ? Math.floor(body.expires_in)
-      : 300;
-  const tokenType =
-    typeof body?.token_type === "string" && body.token_type.trim().length > 0
-      ? body.token_type.trim()
-      : "Bearer";
-  const scope =
-    typeof body?.scope === "string" && body.scope.trim().length > 0
-      ? body.scope.trim()
-      : undefined;
-
-  return {
-    access_token: accessToken,
-    token_type: tokenType,
-    expires_in: expiresIn,
-    ...(scope ? { scope } : {}),
-  };
 }
 
 interface CachedInMemoryAccessToken {

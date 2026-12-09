@@ -38,8 +38,6 @@ function buildAgentgatewayConfig(targets: readonly EjectTargetItem[]): string {
       "content-type",
       "mcp-session-id",
       "mcp-protocol-version",
-      "x-agent-id",
-      "x-agent-token",
       "x-stepup-token",
     ],
     allowMethods: ["GET", "POST", "DELETE", "OPTIONS"],
@@ -86,8 +84,6 @@ function buildAgentgatewayConfig(targets: readonly EjectTargetItem[]): string {
         host: "${AR_SIDECAR_GRPC_HOST:-gateway-sidecar:4101}",
         failureMode: "deny",
         includeRequestHeaders: [
-          "x-agent-id",
-          "x-agent-token",
           "x-stepup-token",
           "mcp-session-id",
         ],
@@ -203,7 +199,7 @@ function buildDockerCompose(controlPlaneUrl: string, defaultTarget: string): str
   const compose = {
     services: {
       "gateway-sidecar": {
-        image: "ghcr.io/agentregistrar/gateway-sidecar:0.2.1",
+        image: "ghcr.io/agentregistrar/gateway-sidecar:0.3.0",
         restart: "unless-stopped",
         ports: ["127.0.0.1:4100:4100", "127.0.0.1:4101:4101"],
         environment: {

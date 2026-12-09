@@ -212,7 +212,7 @@ export class RouterSnapshotManager {
             : preset === "standard"
               ? destructiveToolNames
               : [],
-        require_signed_agent_token: false,
+        require_wag_auth: false,
         priority: 100,
         ...(sqlPolicy ? { sql_policy: sqlPolicy } : {}),
       });

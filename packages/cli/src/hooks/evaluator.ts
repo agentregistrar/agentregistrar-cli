@@ -140,7 +140,7 @@ function buildBaselineRulesForVirtualTargets(
       denied_tools: [],
       denied_databases: [],
       stepup_tools: [],
-      require_signed_agent_token: false,
+      require_wag_auth: false,
       priority: 100,
       mode: effectiveMode,
       ...(isSqlTarget
@@ -290,7 +290,7 @@ function evaluateSingleVirtualCall(params: {
     targetSlug: call.targetSlug,
     requestedTool: call.toolName,
     requestedToolArguments: call.args,
-    headerAgentId: agentId,
+    modeAAgentId: agentId,
   });
 
   const sqlInspection = pdpResult.sql_inspection ?? directSqlInspection;

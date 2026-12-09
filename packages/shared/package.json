@@ -12,6 +12,7 @@
     "./mcp-score": "./src/mcp-score.ts"
   },
   "dependencies": {
+    "@agentregistrar/wag": "^0.2.0",
     "zod": "^4.6.7"
   }
 }

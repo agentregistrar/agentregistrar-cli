@@ -33,7 +33,7 @@ const DeclarativeRuleSchema = z.object({
   denied_tools: z.array(z.string()).default([]),
   denied_databases: z.array(z.string()).default([]),
   stepup_tools: z.array(z.string()).default([]),
-  require_signed_agent_token: z.boolean().default(false),
+  require_wag_auth: z.boolean().default(false),
   priority: z.number().int().min(0).max(10000).default(100),
   enabled: z.boolean().default(true),
   sql_policy: FlexibleSqlPolicySchema.nullable().optional(),
@@ -69,7 +69,7 @@ interface LivePolicyRule {
   denied_tools: string[];
   denied_databases: string[];
   stepup_tools: string[];
-  require_signed_agent_token: boolean;
+  require_wag_auth: boolean;
   priority: number;
   enabled: boolean;
   sql_policy?: FlexibleSqlPolicy | null;
@@ -114,7 +114,7 @@ Options (set):
   --sql-policy <json>             Optional JSON sql_policy object (dialect, guards, tables, columns)
   --argument-rules <json>         Optional JSON array of argument_rules
   --rate-limits <json>            Optional JSON rate_limits object
-  --require-signed-agent-token    Require X-Agent-Token
+  --require-wag-auth              Require verified WAG / RFC 9068 at+jwt authentication
   --priority <n>                  Rule priority (0-10000, default: 100)
   --enabled <true|false>          Enable/disable rule (default: true)
   --dry-run                       Preview without mutating
@@ -127,7 +127,7 @@ Options (explain):
   --args <json>                   Optional JSON object of tool arguments to evaluate
   --caller-sub <sub>              Optional simulated caller_sub
   --caller-scopes <csv>           Optional simulated caller scopes
-  --signed-token                  Simulate valid X-Agent-Token
+  --wag-auth                      Simulate verified WAG / RFC 9068 at+jwt authentication
   --stepup-approved               Simulate valid X-Stepup-Token
 `);
 }
@@ -207,7 +207,7 @@ function stableRuleComparable(rule: {
   denied_tools: string[];
   denied_databases: string[];
   stepup_tools: string[];
-  require_signed_agent_token: boolean;
+  require_wag_auth: boolean;
   priority: number;
   enabled: boolean;
   sql_policy?: FlexibleSqlPolicy | null;
@@ -225,7 +225,7 @@ function stableRuleComparable(rule: {
     denied_tools: [...rule.denied_tools].sort(),
     denied_databases: [...rule.denied_databases].sort(),
     stepup_tools: [...rule.stepup_tools].sort(),
-    require_signed_agent_token: rule.require_signed_agent_token,
+    require_wag_auth: rule.require_wag_auth,
     priority: rule.priority,
     enabled: rule.enabled,
     sql_policy: normalizeSqlPolicy(rule.sql_policy),
@@ -481,7 +481,7 @@ export async function runPoliciesCommand(
         "sql-policy": { type: "string" },
         "argument-rules": { type: "string" },
         "rate-limits": { type: "string" },
-        "require-signed-agent-token": { type: "boolean", default: false },
+        "require-wag-auth": { type: "boolean", default: false },
         priority: { type: "string", default: "100" },
         enabled: { type: "string", default: "true" },
         "dry-run": { type: "boolean", default: false },
@@ -548,8 +548,8 @@ export async function runPoliciesCommand(
       denied_tools: parseCsvList(parsed.values["denied-tools"]) ?? [],
       denied_databases: parseCsvList(parsed.values["denied-databases"]) ?? [],
       stepup_tools: parseCsvList(parsed.values["stepup-tools"]) ?? [],
-      require_signed_agent_token:
-        parsed.values["require-signed-agent-token"],
+      require_wag_auth:
+        parsed.values["require-wag-auth"],
       priority: Number(parsed.values.priority),
       enabled: parsed.values.enabled.trim().toLowerCase() !== "false",
       ...(sqlPolicy ? { sql_policy: sqlPolicy } : {}),
@@ -645,7 +645,7 @@ export async function runPoliciesCommand(
         args: { type: "string" },
         "caller-sub": { type: "string" },
         "caller-scopes": { type: "string" },
-        "signed-token": { type: "boolean", default: false },
+        "wag-auth": { type: "boolean", default: false },
         "stepup-approved": { type: "boolean", default: false },
         json: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
@@ -702,7 +702,7 @@ export async function runPoliciesCommand(
       ...(parsed.values["caller-scopes"] !== undefined
         ? { caller_scopes: parseCsvList(parsed.values["caller-scopes"]) }
         : {}),
-      has_signed_agent_token: parsed.values["signed-token"],
+      has_wag_auth: parsed.values["wag-auth"],
       has_stepup_approval: parsed.values["stepup-approved"],
     };
 
@@ -801,7 +801,7 @@ export async function runPoliciesCommand(
         denied_tools: r.denied_tools,
         denied_databases: r.denied_databases,
         stepup_tools: r.stepup_tools,
-        require_signed_agent_token: r.require_signed_agent_token,
+        require_wag_auth: r.require_wag_auth,
         priority: r.priority,
         enabled: r.enabled,
         ...(r.sql_policy ? { sql_policy: r.sql_policy } : {}),

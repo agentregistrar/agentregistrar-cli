@@ -4,7 +4,6 @@ import {
   computeToolArgsHash,
   evaluatePolicy,
   type EvaluatePolicyResult,
-  type VerifiedAgentTokenSignal,
   type VerifiedModeDSignal,
   type VerifiedStepupTokenSignal,
 } from "@agentregistrar/broker-core/pdp/evaluate";
@@ -313,23 +312,6 @@ export class VirtualMcpRouterEngine {
     return { callerSub, callerScopes };
   }
 
-  private async verifyAgentToken(raw?: string | null): Promise<VerifiedAgentTokenSignal | null> {
-    if (!raw?.trim()) return null;
-    try {
-      const claims = await this.jwksVerifier.verifyAgentTokenJwt(raw.trim());
-      return {
-        present: true,
-        valid: true,
-        agentId: claims.sub,
-        orgId: claims.org_id,
-        ownerType: claims.owner_type,
-        stewardSub: claims.steward_sub,
-      };
-    } catch {
-      return { present: true, valid: false };
-    }
-  }
-
   private async verifyStepupToken(
     raw: string | null | undefined,
   ): Promise<VerifiedStepupTokenSignal | null> {
@@ -415,17 +397,15 @@ export class VirtualMcpRouterEngine {
     snapshot: PdpSnapshotPayload;
     requestedAgentId: string;
     inboundIdentity?: VerifiedInboundWagIdentity | null;
-    agentTokenSignal: VerifiedAgentTokenSignal | null;
   }): {
     evalSnapshot: PdpSnapshotPayload;
     agentId: string;
     modeAAgentId: string | null;
     callerSub: string;
     callerScopes: string[];
-    agentTokenSignal: VerifiedAgentTokenSignal | null;
     modeDToken: VerifiedModeDSignal | null;
   } {
-    const { snapshot, requestedAgentId, inboundIdentity, agentTokenSignal } = params;
+    const { snapshot, requestedAgentId, inboundIdentity } = params;
     if (!inboundIdentity) {
       const { callerSub, callerScopes } = this.resolveCaller(snapshot, requestedAgentId);
       return {
@@ -434,7 +414,6 @@ export class VirtualMcpRouterEngine {
         modeAAgentId: requestedAgentId,
         callerSub,
         callerScopes,
-        agentTokenSignal,
         modeDToken: null,
       };
     }
@@ -447,7 +426,6 @@ export class VirtualMcpRouterEngine {
       modeAAgentId: null,
       callerSub: "",
       callerScopes: [],
-      agentTokenSignal,
       modeDToken: inboundIdentity.modeDToken,
     };
   }
@@ -475,27 +453,23 @@ export class VirtualMcpRouterEngine {
     targetSlug: string;
     method: string;
     agentId?: string;
-    agentToken?: string | null;
     inboundIdentity?: VerifiedInboundWagIdentity | null;
   }): Promise<{ allowed: boolean; evaluation: EvaluatePolicyResult; effectiveAgentId: string }> {
     const snapshot = this.snapshotManager.getSnapshot();
     if (!snapshot) {
       throw new Error("pdp_snapshot_unavailable: fail-closed");
     }
-    const rawAgentTokenSignal = await this.verifyAgentToken(params.agentToken);
     const {
       evalSnapshot,
       agentId,
       modeAAgentId,
       callerSub,
       callerScopes,
-      agentTokenSignal,
       modeDToken,
     } = this.prepareInboundEvaluationContext({
       snapshot,
       requestedAgentId: params.agentId ?? this.defaultAgentId,
       inboundIdentity: params.inboundIdentity,
-      agentTokenSignal: rawAgentTokenSignal,
     });
 
     const evaluation = this.applyModeDAttribution(
@@ -506,7 +480,6 @@ export class VirtualMcpRouterEngine {
         targetSlug: params.targetSlug,
         requestedTool: null,
         modeAAgentId,
-        agentToken: agentTokenSignal,
         modeDToken,
       }),
       params.inboundIdentity,
@@ -527,27 +500,23 @@ export class VirtualMcpRouterEngine {
     agentId?: string;
     targetSlug?: string;
     prefixTools?: boolean;
-    agentToken?: string | null;
     inboundIdentity?: VerifiedInboundWagIdentity | null;
   } = {}): Promise<{ tools: McpToolDefinitionLike[]; stats: RouterListToolsStats }> {
     const snapshot = this.snapshotManager.getSnapshot();
     if (!snapshot) {
       throw new Error("pdp_snapshot_unavailable: fail-closed");
     }
-    const rawAgentTokenSignal = await this.verifyAgentToken(options.agentToken);
     const {
       evalSnapshot,
       agentId,
       modeAAgentId,
       callerSub,
       callerScopes,
-      agentTokenSignal,
       modeDToken,
     } = this.prepareInboundEvaluationContext({
       snapshot,
       requestedAgentId: options.agentId ?? this.defaultAgentId,
       inboundIdentity: options.inboundIdentity,
-      agentTokenSignal: rawAgentTokenSignal,
     });
 
     const targetSlugs = options.targetSlug
@@ -605,7 +574,6 @@ export class VirtualMcpRouterEngine {
           callerScopes,
           targetSlug,
           modeAAgentId,
-          agentToken: agentTokenSignal,
           modeDToken,
         }),
         options.inboundIdentity,
@@ -778,7 +746,6 @@ export class VirtualMcpRouterEngine {
     args?: Record<string, unknown>;
     agentId?: string;
     targetSlug?: string;
-    agentToken?: string | null;
     stepupToken?: string | null;
     inboundIdentity?: VerifiedInboundWagIdentity | null;
     clientCapabilities?: ClientCapabilities;
@@ -806,20 +773,17 @@ export class VirtualMcpRouterEngine {
       );
     }
 
-    const rawAgentTokenSignal = await this.verifyAgentToken(params.agentToken);
     const {
       evalSnapshot,
       agentId,
       modeAAgentId,
       callerSub,
       callerScopes,
-      agentTokenSignal,
       modeDToken,
     } = this.prepareInboundEvaluationContext({
       snapshot,
       requestedAgentId: params.agentId ?? this.defaultAgentId,
       inboundIdentity: params.inboundIdentity,
-      agentTokenSignal: rawAgentTokenSignal,
     });
     const { targetSlug, toolName } = resolved;
 
@@ -875,7 +839,6 @@ export class VirtualMcpRouterEngine {
         requestedToolArguments: toolArgs,
         argsHash,
         modeAAgentId,
-        agentToken: agentTokenSignal,
         modeDToken,
         stepupToken: stepupTokenSignal,
       }),
@@ -977,7 +940,6 @@ export class VirtualMcpRouterEngine {
               requestedToolArguments: toolArgs,
               argsHash,
               modeAAgentId,
-              agentToken: agentTokenSignal,
               modeDToken,
               stepupToken: stepupTokenSignal,
             }),
@@ -1101,7 +1063,6 @@ export class VirtualMcpRouterEngine {
               requestedToolArguments: toolArgs,
               argsHash,
               modeAAgentId,
-              agentToken: agentTokenSignal,
               modeDToken,
               stepupToken: stepupTokenSignal,
             }),
@@ -1229,7 +1190,6 @@ export class VirtualMcpRouterEngine {
     targetSlug?: string;
     cursor?: string;
     agentId?: string;
-    agentToken?: string | null;
     inboundIdentity?: VerifiedInboundWagIdentity | null;
   } = {}): Promise<{
     resources: Array<Record<string, unknown>>;
@@ -1243,7 +1203,6 @@ export class VirtualMcpRouterEngine {
           targetSlug: slug,
           method: "resources/list",
           agentId: options.agentId,
-          agentToken: options.agentToken,
           inboundIdentity: options.inboundIdentity,
         });
         if (!auth.allowed) {
@@ -1273,7 +1232,6 @@ export class VirtualMcpRouterEngine {
     targetSlug?: string;
     cursor?: string;
     agentId?: string;
-    agentToken?: string | null;
     inboundIdentity?: VerifiedInboundWagIdentity | null;
   } = {}): Promise<{
     resourceTemplates: Array<Record<string, unknown>>;
@@ -1287,7 +1245,6 @@ export class VirtualMcpRouterEngine {
           targetSlug: slug,
           method: "resources/templates/list",
           agentId: options.agentId,
-          agentToken: options.agentToken,
           inboundIdentity: options.inboundIdentity,
         });
         if (!auth.allowed) {
@@ -1312,7 +1269,6 @@ export class VirtualMcpRouterEngine {
     uri: string;
     targetSlug?: string;
     agentId?: string;
-    agentToken?: string | null;
     inboundIdentity?: VerifiedInboundWagIdentity | null;
   }): Promise<{ contents: Array<Record<string, unknown>> }> {
     if (!this.upstream.readResource) {
@@ -1324,7 +1280,6 @@ export class VirtualMcpRouterEngine {
         targetSlug: mappedSlug,
         method: "resources/read",
         agentId: params.agentId,
-        agentToken: params.agentToken,
         inboundIdentity: params.inboundIdentity,
       });
       if (!auth.allowed) {
@@ -1342,7 +1297,6 @@ export class VirtualMcpRouterEngine {
         targetSlug: slug,
         method: "resources/read",
         agentId: params.agentId,
-        agentToken: params.agentToken,
         inboundIdentity: params.inboundIdentity,
       });
       if (!auth.allowed) {
@@ -1369,7 +1323,6 @@ export class VirtualMcpRouterEngine {
     prefixPrompts?: boolean;
     cursor?: string;
     agentId?: string;
-    agentToken?: string | null;
     inboundIdentity?: VerifiedInboundWagIdentity | null;
   } = {}): Promise<{ prompts: Array<Record<string, unknown>> }> {
     if (!this.upstream.listPrompts) return { prompts: [] };
@@ -1385,7 +1338,6 @@ export class VirtualMcpRouterEngine {
           targetSlug: slug,
           method: "prompts/list",
           agentId: options.agentId,
-          agentToken: options.agentToken,
           inboundIdentity: options.inboundIdentity,
         });
         if (!auth.allowed) {
@@ -1417,7 +1369,6 @@ export class VirtualMcpRouterEngine {
     arguments?: Record<string, string>;
     targetSlug?: string;
     agentId?: string;
-    agentToken?: string | null;
     inboundIdentity?: VerifiedInboundWagIdentity | null;
   }): Promise<{ description?: string; messages: Array<Record<string, unknown>> }> {
     if (!this.upstream.getPrompt) {
@@ -1464,7 +1415,6 @@ export class VirtualMcpRouterEngine {
       targetSlug: resolvedSlug,
       method: "prompts/get",
       agentId: params.agentId,
-      agentToken: params.agentToken,
       inboundIdentity: params.inboundIdentity,
     });
     if (!auth.allowed) {

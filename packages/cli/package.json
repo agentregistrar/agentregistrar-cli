@@ -1,6 +1,6 @@
 {
   "name": "@agentregistrar/cli",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Apache-2.0 CLI and customer-side MCP router (agentregistrar / arctl) for Agent Registrar: Workload Authorization Grants (WAG) & Transitive Federation, zero-account scan/wrap, local MCP target introspection, SQL and argument policy enforcement, shadow mode, shareable policy packs, client config sync, MPP request attestation, and org administration.",
   "license": "Apache-2.0",
   "private": false,
@@ -39,6 +39,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@agentregistrar/wag": "^0.2.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
