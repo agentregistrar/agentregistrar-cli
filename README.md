@@ -1,10 +1,10 @@
 # Agent Registrar CLI and In-VPC Sidecar
 
-Apache-2.0 customer-side MCP router, Workload Authorization Grant (WAG) & Transitive Federation CLI, local scanner, Shareable Policy Packs, SQL and argument firewall, and in-VPC Envoy `ext_authz` sidecar for [Agent Registrar](https://agentregistrar.dev).
+Apache-2.0 customer-side MCP router (`arctl` / `agentregistrar`), Workload Authorization Grant (WAG) & Transitive Federation CLI, local scanner, Shareable Policy Packs, SQL and argument firewall, and in-VPC Envoy `ext_authz` sidecar for [Agent Registrar](https://agentregistrar.dev), the developer-first Agent Identity Provider.
 
-Keep upstream API keys, database URLs, SQL queries, and tool payloads strictly on your own machines or inside your VPC while enforcing deterministic tool allowlists, SQL dialect and column guards, Mode D WAG & RFC 9068 `at+jwt` verification, Shadow Mode (`mode: "monitor"`), runaway loop circuit breakers, and Slack/Telegram step-up approvals across Cursor, Claude Code, Codex, VS Code, OpenClaw, Claude Managed Agents, and shared team agents.
+Keep upstream API keys, database URLs, SQL queries, and tool payloads strictly on your own machines or inside your VPC while enforcing deterministic tool allowlists, SQL dialect and column guards, Mode D WAG & RFC 9068 `at+jwt` verification, Shadow Mode (`mode: "monitor"`), runaway loop circuit breakers, and write approvals where your team works across Cursor, Claude Code, Codex, VS Code, OpenClaw, Claude Managed Agents, and shared team agents.
 
-## 30-second zero-account quickstart
+## Zero-account local quickstart
 
 Requires Node.js `20.0.0` or newer. No Agent Registrar account required for local `scan`, `wrap`, Policy Packs, or `.agentregistrar.yaml`:
 
@@ -81,7 +81,7 @@ This repository contains the Apache-2.0 customer-side MCP data plane only:
 ## Core capabilities
 
 - **Workload Authorization Grants (WAG) & Transitive Federation:** Mint 45s ES256 `oauth-wag+jwt` assertions, connect headless `--wag` MCP servers with in-memory token auto-refresh, verify inbound multi-alg WAG / RFC 9068 `at+jwt` tokens offline in `arctl router` and `gateway-sidecar`, and run 1-step RFC 8693 transitive federation (`Claude -> Agent Registrar -> Datadog`).
-- **Context token reduction:** `agentregistrar router` strips disallowed write and admin tools out of `tools/list` before they reach the model context, cutting token bloat and stopping permission-denied retry loops.
+- **Context token reduction:** `arctl router` strips disallowed write and admin tools out of `tools/list` before they reach the model context, cutting token bloat and stopping permission-denied retry loops.
 - **SQL dialect and safety guards:** Pure-TypeScript fail-closed SQL tokenizer supporting `postgres`, `clickhouse`, `mysql`, `sqlite`, and `auto` profiles. Enforces `allowed_statement_classes`, `allowed_tables`, `denied_tables`, `denied_columns` (fail-closed on `SELECT *`), `require_where_on_write`, and `require_limit_on_select`, while blocking stacked queries, writable CTE smuggling, ClickHouse `url()`/`s3()`/`file()`/`remote()`/`INSERT INTO FUNCTION`, MySQL `/*!50000 ... */` executable comments, and SQLite `PRAGMA`/`ATTACH`.
 - **Declarative tool argument rules:** Safe glob, pipe (`|`) alternation, and typed operators (`eq`, `neq`, `in`, `not_in`, `glob`, `not_glob`, `prefix`, `contains`, `gt`, `gte`, `lt`, `lte`, `exists`) with `deny`, `allow_only`, and `stepup` actions plus symmetric 32-hex/dashed UUID canonicalization. Glob patterns also work across `allowed_tools`, `denied_tools`, and `stepup_tools`.
 - **Shadow Mode (`mode: "monitor"`):** Evaluates monitor-mode rules normally, logs `would_deny` metadata, and allows calls through while NEVER overriding revoked/suspended agents or `enforce`-mode org/team ceilings.
